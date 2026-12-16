@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Merged upstream (v5.3.0 + 44 commits, 243da8c). Upstream replaced `linux-loader.js`,
+  `test-launch.sh` and `test-flow.sh` with `launch.sh` and the
+  `stubs/cowork/` modules, so the fork's additions were ported: the quit
+  confirmation and Tray deduplication now live in `frame-fix-wrapper.js`,
+  the openSUSE notes moved from `docs/known-issues.md` to `docs/FAQ.md`.
+  Upstream's own `quickAccess`, ClaudeVM IPC overrides, `/sessions` setup
+  and `getHostPlatform()` patch supersede the fork's versions. The
+  `a-api.anthropic.com` CSP tweak was dropped (cosmetic console error only)
 - Window close behavior: closing the window now minimizes to the taskbar instead
   of hiding to the system tray. On KDE Plasma 6 Wayland, Electron's system tray
   integration is broken — KDE calls `ProvideXdgActivationToken` on the

@@ -15,8 +15,8 @@
  *   - Then vm.spawn() to launch the Claude Code binary
  *
  * Path translations performed:
- *   - /usr/local/bin/claude -> resolved via claude-code-vm (macOS) or ~/.local/bin/claude (Linux)
- *   - /sessions/... -> ~/Library/Application Support/Claude/LocalAgentModeSessions/sessions/...
+ *   - /usr/local/bin/claude -> resolved via claude-code-vm or ~/.local/bin/claude
+ *   - /sessions/... -> ${XDG_CONFIG_HOME}/Claude/local-agent-mode-sessions/sessions/...
  *
  * Security hardening applied:
  *   - Command injection prevention (execFile instead of exec)
@@ -26,22 +26,46 @@
  *
  * Based on reverse engineering of swift_addon.node via pyghidra-lite
  */
-console.log('[claude-swift-stub] LOADING MODULE - this confirms our stub is being used');
-console.log('[claude-swift-stub] process.platform at load time:', process.platform);
-console.log('[claude-swift-stub] Stack at load:', new Error().stack.split('\n').slice(1, 5).join('\n'));
-console.log('[claude-swift-stub] Module filename:', __filename);
+console.log('[claude-swift-stub] Module loaded: ' + __filename);
 const EventEmitter = require("events");
 const { spawn: nodeSpawn, spawnSync: nodeSpawnSync, execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
+const {
+  createDirs,
+  isPathSafe,
+  translateVmPathStrict: _translateVmPathStrict,
+  translateVmPathsInString: _translateVmPathsInString,
+  canonicalizeHostPath,
+  canonicalizeVmPathStrict: _canonicalizeVmPathStrict,
+  canonicalizePathForHostAccess: _canonicalizePathForHostAccess,
+  validateMountName,
+  validateRelativePathWithinHome,
+} = require('../../../../cowork/dirs.js');
+const { isMountRootTooBroad } = require('../../../../cowork/mount_root_bound.js');
+const { createSessionStore } = require('../../../../cowork/session_store.js');
+const { createSessionsApi } = require('../../../../cowork/sessions_api.js');
+const { createSessionOrchestrator } = require('../../../../cowork/session_orchestrator.js');
+const { redactCredentials, redactHomeDir } = require('../../../../cowork/credential_classifier.js');
+const { wrapWithBwrap } = require('../../../../cowork/process_manager.js');
+const { classifyBridgeSpawn, planBridgeSpawn, probeBridgeSandbox } = require('../../../../cowork/bridge_sandbox.js');
+const {
+  extractCliSessionId,
+  getIgnoredSdkMessageType,
+  hasAssistantResponse,
+  isFlatlineResumeResult,
+  isSuccessfulResult,
+  parseJsonLine,
+} = require('../../../../cowork/stream_protocol.js');
 
-const APP_SUPPORT_ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'Claude');
-const LOCAL_AGENT_ROOT = path.join(APP_SUPPORT_ROOT, 'LocalAgentModeSessions');
+const DIRS = global.__coworkDirs || createDirs();
+const CLAUDE_CONFIG_ROOT = DIRS.claudeConfigRoot;
+const LOCAL_AGENT_ROOT = DIRS.claudeLocalAgentRoot;
 
-// SECURITY: Log to user-writable location with restricted permissions
-const LOG_DIR = path.join(APP_SUPPORT_ROOT, 'logs');
+
+const LOG_DIR = process.env.CLAUDE_LOG_DIR || DIRS.coworkLogsDir;
 const TRACE_FILE = path.join(LOG_DIR, 'claude-swift-trace.log');
 
 // Ensure log directory exists with secure permissions
@@ -49,28 +73,27 @@ try {
   fs.mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
 } catch (e) {}
 
+
+const MAX_TRACE_FILE_BYTES = 50 * 1024 * 1024;
+try {
+  const _traceStats = fs.statSync(TRACE_FILE);
+  if (_traceStats.size > MAX_TRACE_FILE_BYTES) {
+    const _keepBytes = 10 * 1024 * 1024;
+    const _fd = fs.openSync(TRACE_FILE, 'r');
+    const _buf = Buffer.alloc(_keepBytes);
+    const _bytesRead = fs.readSync(_fd, _buf, 0, _keepBytes, _traceStats.size - _keepBytes);
+    fs.closeSync(_fd);
+    fs.writeFileSync(TRACE_FILE, _buf.slice(0, _bytesRead), { mode: 0o600 });
+  }
+} catch (_) {}
+
 const TRACE_IO = process.env.CLAUDE_COWORK_TRACE_IO === '1';
 
+
+const MAX_STDIN_HISTORY_BYTES = 10 * 1024 * 1024; // 10 MB
+
 function redactForLogs(input) {
-  let text = String(input);
-
-  // Common header / token formats
-  text = text.replace(/(Authorization:\s*Bearer)\s+[^\s]+/gi, '$1 [REDACTED]');
-  text = text.replace(/(Bearer)\s+[A-Za-z0-9._-]+/g, '$1 [REDACTED]');
-
-  // JSON-style secrets
-  text = text.replace(/("authorization"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
-  text = text.replace(/("api[_-]?key"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
-  text = text.replace(/("access[_-]?token"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
-  text = text.replace(/("refresh[_-]?token"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2');
-
-  // Env var leakage
-  text = text.replace(/(ANTHROPIC_API_KEY=)[^\s]+/g, '$1[REDACTED]');
-
-  // Cookies
-  text = text.replace(/(cookie:\s*)[^\n\r]+/gi, '$1[REDACTED]');
-
-  return text;
+  return redactCredentials(String(input));
 }
 
 function trace(msg) {
@@ -79,66 +102,48 @@ function trace(msg) {
   const line = `[${ts}] ${safeMsg}\n`;
   console.log('[TRACE] ' + safeMsg);
   try {
-    // SECURITY: Append with restrictive permissions
+    
     fs.appendFileSync(TRACE_FILE, line, { mode: 0o600 });
   } catch(e) {}
 }
 trace("=== MODULE LOADING ===");
 trace("Trace IO logging: " + (TRACE_IO ? "enabled (CLAUDE_COWORK_TRACE_IO=1)" : "disabled"));
 
-// SECURITY: Allowlist of environment variables to pass to spawned process
-const ENV_ALLOWLIST = [
-  'PATH', 'HOME', 'USER', 'SHELL', 'TERM', 'LANG', 'LC_ALL', 'LC_CTYPE',
-  'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
-  'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
-  'NODE_ENV', 'ELECTRON_RUN_AS_NODE',
-  // Claude-specific
-  'ANTHROPIC_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'
-];
-
-// OAUTH COMPLIANCE: Pattern to detect env var keys that specifically carry
-// OAuth/bearer credentials. These are blocked from being forwarded to
-// subprocesses even if the Claude Desktop renderer includes them in
-// additionalEnv, ensuring OAuth tokens never transit this compatibility layer.
-//
-// Deliberately narrow: generic terms like "token" and "secret" are omitted to
-// avoid blocking legitimate provider credentials (e.g., AWS_SECRET_ACCESS_KEY,
-// AWS_SESSION_TOKEN) in Bedrock/Vertex configurations.
-const BLOCKED_ENV_KEY_PATTERN = /oauth[_.]?token|bearer[_.]?token|session_?cookie|ANTHROPIC_AUTH_TOKEN/i;
-
-// Keys that must pass through filterEnv even though they match the pattern above.
-// CLAUDE_CODE_OAUTH_TOKEN is the legitimate auth mechanism — the CLI needs it.
-const CREDENTIAL_EXEMPT_KEYS = new Set(['CLAUDE_CODE_OAUTH_TOKEN']);
+const { filterEnv: _filterEnv } = require('../../../../cowork/env_filter.js');
 
 function filterEnv(baseEnv, additionalEnv) {
-  const filtered = {};
-  for (const key of ENV_ALLOWLIST) {
-    if (baseEnv[key] !== undefined) {
-      filtered[key] = baseEnv[key];
-    }
-  }
-  // Additional env vars from Claude Desktop — filter out credential-like keys,
-  // but exempt keys that are legitimate auth mechanisms for the CLI.
-  if (additionalEnv) {
-    for (const [key, val] of Object.entries(additionalEnv)) {
-      if (BLOCKED_ENV_KEY_PATTERN.test(key) && !CREDENTIAL_EXEMPT_KEYS.has(key)) {
-        trace('OAUTH COMPLIANCE: blocked additionalEnv key: ' + key);
-        continue;
-      }
-      filtered[key] = val;
-    }
-  }
-  return filtered;
+  return _filterEnv(baseEnv, additionalEnv, trace);
 }
 
-// SECURITY: Validate path doesn't escape intended directory
-function isPathSafe(basePath, targetPath) {
-  const resolved = path.resolve(basePath, targetPath);
-  return resolved.startsWith(path.resolve(basePath) + path.sep) || resolved === path.resolve(basePath);
+const SESSIONS_BASE = DIRS.claudeSessionsBase;
+
+// Wrapper over dirs.js translateVmPathStrict that binds SESSIONS_BASE
+// and adds security trace logging before propagating the error.
+function translateVmPathStrict(vmPath) {
+  try {
+    return _translateVmPathStrict(SESSIONS_BASE, vmPath);
+  } catch (err) {
+    if (err.message.includes('Path traversal')) {
+      trace(err.message);
+    }
+    throw err;
+  }
 }
 
-// Sessions directory in user space (not /sessions)
-const SESSIONS_BASE = path.join(LOCAL_AGENT_ROOT, 'sessions');
+function translateVmPathsInString(str) {
+  return _translateVmPathsInString(SESSIONS_BASE, str);
+}
+
+function extractSessionNameFromVmPathStrict(vmPath) {
+  const hostPath = translateVmPathStrict(vmPath);
+  const relativePath = path.relative(SESSIONS_BASE, hostPath);
+  const parts = relativePath.split(path.sep).filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error('Missing session name in VM path: ' + vmPath);
+  }
+  return parts[0];
+}
+
 
 function generateUUID() {
   if (typeof crypto.randomUUID === 'function') {
@@ -169,25 +174,59 @@ function compareSemverDesc(a, b) {
   return 0;
 }
 
-function resolveClaudeBinaryPath() {
-  // 1. Try macOS-style claude-code-vm path (for macOS/VM compatibility)
-  const vmRoot = path.join(APP_SUPPORT_ROOT, 'claude-code-vm');
+function isRunnableLinuxBinary(p) {
+  // Real full paths only -- symlinks are banned. The launch.sh band-aid and
+  // stale installs can plant loose symlinks in a claude-code-vm root; following
+  // them is fragile and is a source of "exited with code 127" (issue #132).
+  // Reject the candidate outright if it is a symlink (lstat, no realpath
+  // following) and accept only a real, executable Linux ELF or shebang script.
   try {
-    const entries = fs
-      .readdirSync(vmRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort(compareSemverDesc);
-
-    for (const version of entries) {
-      const candidate = path.join(vmRoot, version, 'claude');
-      if (fs.existsSync(candidate)) {
-        trace('Resolved Claude binary (claude-code-vm): ' + candidate);
-        return candidate;
-      }
+    const lst = fs.lstatSync(p);
+    if (lst.isSymbolicLink()) return false;    // symlinks are banned
+    if (!lst.isFile()) return false;
+    fs.accessSync(p, fs.constants.X_OK);        // must be executable
+    const fd = fs.openSync(p, 'r');
+    try {
+      const buf = Buffer.alloc(4);
+      if (fs.readSync(fd, buf, 0, 4, 0) < 4) return false;
+      // ELF: 0x7F 'E' 'L' 'F'
+      if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return true;
+      // Shebang script (#!) -- a node/sh wrapper is fine
+      if (buf[0] === 0x23 && buf[1] === 0x21) return true;
+      // Mach-O (0xCF/0xCE/0xFE/0xCA magic) and anything else: reject.
+      return false;
+    } finally {
+      fs.closeSync(fd);
     }
-  } catch (e) {
-    trace('claude-code-vm not available: ' + e.message);
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveClaudeBinaryPath() {
+  // 1. Prefer Claude Desktop's downloaded claude-code-vm roots, resolved with XDG-aware paths.
+  for (const vmRoot of DIRS.claudeVmRoots) {
+    try {
+      const entries = fs
+        .readdirSync(vmRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort(compareSemverDesc);
+
+      for (const version of entries) {
+        const candidate = path.join(vmRoot, version, 'claude');
+        if (!fs.existsSync(candidate)) continue;
+        if (isRunnableLinuxBinary(candidate)) {
+          trace('Resolved Claude binary (claude-code-vm): ' + candidate);
+          return candidate;
+        }
+        // Fall through to the native Linux binary instead of spawning a
+        // binary that would exit 127 on Linux.
+        trace('Skipping non-runnable claude-code-vm binary: ' + candidate);
+      }
+    } catch (e) {
+      trace('claude-code-vm root not available: ' + vmRoot + ' (' + e.message + ')');
+    }
   }
 
   // 2. On Linux, find the native Claude Code CLI binary
@@ -199,15 +238,19 @@ function resolveClaudeBinaryPath() {
     }
   }
 
-  const home = os.homedir();
+  const home = (global.__coworkPasswdHomedir || os.userInfo().homedir);
   const linuxCandidates = [
     path.join(home, '.local/bin/claude'),
     path.join(home, '.npm-global/bin/claude'),
-    '/home/linuxbrew/.linuxbrew/bin/claude',
-    path.join(home, '.linuxbrew/bin/claude'),
     '/usr/local/bin/claude',
     '/usr/bin/claude',
     '/snap/bin/claude',
+    // Linuxbrew
+    '/home/linuxbrew/.linuxbrew/bin/claude',
+    path.join(home, '.linuxbrew/bin/claude'),
+    // Version managers (mise, asdf)
+    path.join(home, '.local/share/mise/shims/claude'),
+    path.join(home, '.asdf/shims/claude'),
   ];
   for (const candidate of linuxCandidates) {
     try {
@@ -240,7 +283,7 @@ function resolveClaudeBinaryPath() {
  * }
  *
  * We create symlinks at:
- *   ~/Library/Application Support/Claude/LocalAgentModeSessions/sessions/<session>/mnt/<mountName>
+ *   ${XDG_CONFIG_HOME}/Claude/local-agent-mode-sessions/sessions/<session>/mnt/<mountName>
  * Pointing to:
  *   ~/<additionalMounts[mountName].path>
  *
@@ -249,6 +292,7 @@ function resolveClaudeBinaryPath() {
  *   - "uploads" is a directory, not a symlink
  *   - "outputs" is typically handled separately
  */
+
 function createMountSymlinks(sessionName, additionalMounts) {
   trace('=== CREATE MOUNT SYMLINKS ===');
   trace('Session name: ' + sessionName);
@@ -286,12 +330,21 @@ function createMountSymlinks(sessionName, additionalMounts) {
   }
 
   // Create symlinks for each mount
+  // Track failures for required mounts (.claude is critical for transcripts)
+  const REQUIRED_MOUNTS = new Set(['.claude']);
+  const failedMounts = [];
   const mountEntries = Object.entries(additionalMounts);
   trace('Processing ' + mountEntries.length + ' mount entries');
 
   for (const [mountName, mountInfo] of mountEntries) {
     trace('--- Processing mount: ' + mountName + ' ---');
     trace('  Mount info: ' + JSON.stringify(mountInfo));
+
+    if (!validateMountName(mountName)) {
+      trace('  Rejected mount: ' + mountName);
+      failedMounts.push(mountName);
+      continue;
+    }
 
     const mountPoint = path.join(mntDir, mountName);
 
@@ -307,7 +360,12 @@ function createMountSymlinks(sessionName, additionalMounts) {
       // On macOS, uploads is a VM shared mount. On Linux (no VM),
       // we symlink to the host uploads dir so Claude Code can see files.
       const uploadsRelPath = (typeof mountInfo === 'object' && mountInfo !== null) ? (mountInfo.path || '') : String(mountInfo || '');
-      const hostUploadsPath = path.join(os.homedir(), uploadsRelPath);
+      if (uploadsRelPath !== '' && !validateRelativePathWithinHome(uploadsRelPath)) {
+        trace('  Rejected uploads path');
+        failedMounts.push(mountName);
+        continue;
+      }
+      const hostUploadsPath = path.join((global.__coworkPasswdHomedir || os.userInfo().homedir), uploadsRelPath);
       try {
         fs.mkdirSync(hostUploadsPath, { recursive: true, mode: 0o700 });
         if (fs.existsSync(mountPoint)) {
@@ -320,18 +378,46 @@ function createMountSymlinks(sessionName, additionalMounts) {
             }
             fs.unlinkSync(mountPoint);
           } else if (stat.isDirectory()) {
-            // Replace empty directory with symlink
-            fs.rmdirSync(mountPoint);
+            // Preserve stale uploads contents before replacing with a symlink.
+            for (const entry of fs.readdirSync(mountPoint)) {
+              const sourcePath = path.join(mountPoint, entry);
+              const destPath = path.join(hostUploadsPath, entry);
+              if (fs.existsSync(destPath)) {
+                trace('  Uploads entry already exists at host path, preserving destination: ' + destPath);
+                continue;
+              }
+              try {
+                fs.renameSync(sourcePath, destPath);
+              } catch (moveErr) {
+                // renameSync fails across filesystems (EXDEV); fall back to copy+delete
+                if (moveErr.code === 'EXDEV') {
+                  const srcStat = fs.statSync(sourcePath);
+                  if (srcStat.isDirectory()) {
+                    fs.cpSync(sourcePath, destPath, { recursive: true });
+                  } else {
+                    fs.copyFileSync(sourcePath, destPath);
+                  }
+                  fs.rmSync(sourcePath, { recursive: true, force: true });
+                } else {
+                  trace('  WARNING: Could not move upload entry ' + entry + ': ' + moveErr.message);
+                }
+              }
+            }
+            fs.rmSync(mountPoint, { recursive: true, force: true });
+          } else {
+            fs.unlinkSync(mountPoint);
           }
         }
         fs.symlinkSync(hostUploadsPath, mountPoint);
         trace('  Created uploads symlink: ' + mountPoint + ' -> ' + hostUploadsPath);
       } catch (e) {
         trace('  ERROR creating uploads symlink: ' + e.message);
+        failedMounts.push(mountName);
         // Fallback: create directory so process doesn't crash
         try {
           if (!fs.existsSync(mountPoint)) {
             fs.mkdirSync(mountPoint, { recursive: true, mode: 0o700 });
+            trace('  Created fallback directory for uploads');
           }
         } catch (_) {}
       }
@@ -346,29 +432,68 @@ function createMountSymlinks(sessionName, additionalMounts) {
       relativePath = mountInfo;
     }
 
+    if (relativePath !== '' && !validateRelativePathWithinHome(relativePath)) {
+      trace('  Rejected relativePath');
+      failedMounts.push(mountName);
+      continue;
+    }
+
     // Construct the full host path
-    // Empty path means homedir itself
+    // Empty path means homedir itself.
+    // Since Claude Desktop v1.569.0+, getVMStorageSubpath returns root-relative
+    // subpaths (e.g. "home/user/.config/...") instead of homedir-relative paths.
+    // Detect this format to avoid doubled paths like /home/user/home/user/...
+    const _homedir = (global.__coworkPasswdHomedir || os.userInfo().homedir);
+    const _asAbsolute = '/' + relativePath;
     const hostPath = relativePath === ''
-      ? os.homedir()
-      : path.join(os.homedir(), relativePath);
+      ? _homedir
+      : path.isAbsolute(relativePath)
+        ? relativePath
+        : (_asAbsolute === _homedir || _asAbsolute.startsWith(_homedir + '/'))
+          ? _asAbsolute
+          : path.join(_homedir, relativePath);
 
     trace('  Relative path: "' + relativePath + '"');
     trace('  Host path: ' + hostPath);
     trace('  Mount point: ' + mountPoint);
 
+    // Phase 3: refuse mount roots that are too broad to bound the agent.
+    // Rules: not $HOME, not '/', not shallower than three path segments.
+    // The user picks the boundary by picking cwd; the wrapper enforces a
+    // sensible default. See stubs/cowork/mount_root_bound.js.
+    if (isMountRootTooBroad(hostPath, _homedir)) {
+      trace('  REJECTED: mount root too broad — Cowork refuses sessions rooted at $HOME or shallower than 3 path segments. Pick a project subdirectory.');
+      failedMounts.push(mountName);
+      try {
+        const { Notification } = require('electron');
+        if (Notification && typeof Notification.isSupported === 'function' && Notification.isSupported()) {
+          new Notification({
+            title: 'Cowork session refused',
+            body: 'Selected folder is too broad to use as a session root. Pick a project subdirectory.',
+          }).show();
+        }
+      } catch (_) {}
+      continue;
+    }
+
     // Verify host path exists
     if (!fs.existsSync(hostPath)) {
       trace('  WARNING: Host path does not exist: ' + hostPath);
-      // Try to create it for output directories
-      if (mountName === 'outputs' || mountInfo.mode === 'rw') {
+      // Try to create it for output directories or writable mounts (rw, rwd, etc.)
+      const isWritable = mountName === 'outputs' ||
+        (typeof mountInfo.mode === 'string' && mountInfo.mode.includes('w'));
+      if (isWritable) {
         try {
           fs.mkdirSync(hostPath, { recursive: true, mode: 0o700 });
           trace('  Created host directory: ' + hostPath);
         } catch (e) {
           trace('  ERROR creating host directory: ' + e.message);
+          failedMounts.push(mountName);
           continue;
         }
       } else {
+        trace('  ERROR: Host path missing and mount is read-only');
+        failedMounts.push(mountName);
         continue;
       }
     }
@@ -386,7 +511,20 @@ function createMountSymlinks(sessionName, additionalMounts) {
           trace('  Removing existing symlink (pointed to: ' + existingTarget + ')');
           fs.unlinkSync(mountPoint);
         } else if (stats.isDirectory()) {
-          trace('  Mount point is a directory, skipping symlink creation');
+          // Mount point is a directory. This happens for nested mounts
+          // (e.g. .local-plugins/cache/.../mcpb-cache) that resolve through
+          // a parent symlink to a real directory on the host. If the resolved
+          // path matches the target host path, the mount is effectively set up.
+          try {
+            const resolvedMountPoint = fs.realpathSync(mountPoint);
+            const resolvedHostPath = fs.realpathSync(hostPath);
+            if (resolvedMountPoint === resolvedHostPath) {
+              trace('  Mount point resolves to host path via parent symlink — already mounted');
+              continue;
+            }
+          } catch (_) {}
+          trace('  ERROR: Mount point is a directory, cannot create symlink');
+          failedMounts.push(mountName);
           continue;
         } else {
           trace('  Removing existing file at mount point');
@@ -394,10 +532,15 @@ function createMountSymlinks(sessionName, additionalMounts) {
         }
       }
 
+      // Ensure parent dir exists -- nested mount keys like ".claude/skills"
+      // need ".claude/" to exist before symlinkSync can place "skills" inside.
+      // Idempotent for non-nested keys (parent already equals mntDir).
+      fs.mkdirSync(path.dirname(mountPoint), { recursive: true, mode: 0o700 });
       fs.symlinkSync(hostPath, mountPoint);
       trace('  SUCCESS: Created symlink ' + mountPoint + ' -> ' + hostPath);
     } catch (e) {
       trace('  ERROR creating symlink: ' + e.message);
+      failedMounts.push(mountName);
     }
   }
 
@@ -421,35 +564,129 @@ function createMountSymlinks(sessionName, additionalMounts) {
   }
   trace('=== END MOUNT SYMLINKS ===');
 
+  // Fail if any required mounts failed
+  const failedRequired = failedMounts.filter(m => REQUIRED_MOUNTS.has(m));
+  if (failedRequired.length > 0) {
+    trace('FATAL: Required mounts failed: ' + failedRequired.join(', '));
+    return false;
+  }
+  if (failedMounts.length > 0) {
+    trace('WARNING: Non-required mounts failed: ' + failedMounts.join(', '));
+  }
   return true;
 }
 
 /**
- * Extract session name from spawn arguments or process name
- * The session name is used in paths like /sessions/<sessionName>/mnt/...
+ * Extract session name only from validated VM paths supplied by the asar.
+ * Never falls back to processName, which is human-readable metadata.
  */
-function extractSessionName(processName, args) {
-  // First try to extract from args (look for /sessions/<name>/ pattern)
-  if (args && Array.isArray(args)) {
-    for (const arg of args) {
-      if (typeof arg === 'string') {
-        const match = arg.match(/\/sessions\/([^\/]+)\//);
-        if (match) {
-          trace('Extracted session name from args: ' + match[1]);
-          return match[1];
-        }
+function extractSessionName(args, envVars, sharedCwdPath) {
+  if (typeof sharedCwdPath === 'string' && sharedCwdPath.startsWith('/sessions/')) {
+    const sessionName = extractSessionNameFromVmPathStrict(sharedCwdPath);
+    trace('Extracted session name from sharedCwdPath: ' + sessionName);
+    return sessionName;
+  }
+
+  if (envVars && typeof envVars === 'object') {
+    for (const [key, value] of Object.entries(envVars)) {
+      if (typeof value === 'string' && value.startsWith('/sessions/')) {
+        const sessionName = extractSessionNameFromVmPathStrict(value);
+        trace('Extracted session name from envVar ' + key + ': ' + sessionName);
+        return sessionName;
       }
     }
   }
 
-  // Fall back to process name
-  if (processName) {
-    trace('Using process name as session name: ' + processName);
-    return processName;
+  if (args && Array.isArray(args)) {
+    for (const arg of args) {
+      if (typeof arg === 'string' && arg.startsWith('/sessions/')) {
+        const sessionName = extractSessionNameFromVmPathStrict(arg);
+        trace('Extracted session name from args: ' + sessionName);
+        return sessionName;
+      }
+    }
   }
 
-  trace('WARNING: Could not determine session name');
+  trace('WARNING: No validated VM path available for session name extraction');
   return null;
+}
+
+function findSessionName(args, envVars, sharedCwdPath) {
+  try {
+    return extractSessionName(args, envVars, sharedCwdPath);
+  } catch (err) {
+    trace('Invalid VM path: ' + err.message);
+    throw err;
+  }
+}
+
+function canonicalizeVmPathStrict(vmPath) {
+  try {
+    return _canonicalizeVmPathStrict(SESSIONS_BASE, vmPath);
+  } catch (err) {
+    if (err.message.includes('Path traversal')) {
+      trace(err.message);
+    }
+    throw err;
+  }
+}
+
+// Route VM paths through strict validation+canonicalization, host paths
+// through canonicalizeHostPath. Used by files.* and other surfaces that
+// receive paths from the asar without knowing the path type.
+function canonicalizePathForHostAccess(inputPath) {
+  return _canonicalizePathForHostAccess(SESSIONS_BASE, inputPath);
+}
+
+// For arbitrary host paths from desktop integrations, avoid ancestor walking
+// if the target is missing or inaccessible. Those paths are not crossing the
+// VM boundary, so preserve the original string unless realpath succeeds.
+function canonicalizeResolvableHostPath(hostPath) {
+  if (typeof hostPath !== 'string' || !path.isAbsolute(hostPath)) {
+    return hostPath;
+  }
+  try {
+    return fs.realpathSync(hostPath);
+  } catch (_) {
+    return hostPath;
+  }
+}
+
+function getSessionRootForVmPath(vmPath) {
+  return path.join(SESSIONS_BASE, extractSessionNameFromVmPathStrict(vmPath));
+}
+
+function findNearestExistingAncestorWithin(hostPath, stopAtPath) {
+  if (typeof hostPath !== 'string' || hostPath.length === 0) {
+    throw new Error('Missing host path for bounded ancestor lookup');
+  }
+  if (typeof stopAtPath !== 'string' || stopAtPath.length === 0) {
+    throw new Error('Missing stop path for bounded ancestor lookup');
+  }
+
+  const boundary = path.resolve(stopAtPath);
+  let current = path.resolve(hostPath);
+
+  while (true) {
+    const relative = path.relative(boundary, current);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error('Path escapes session root: ' + hostPath);
+    }
+    try {
+      return fs.realpathSync(current);
+    } catch (_) {
+      if (current === boundary) {
+        break;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        break;
+      }
+      current = parent;
+    }
+  }
+
+  throw new Error('No existing ancestor found within session root: ' + hostPath);
 }
 
 class SwiftAddonStub extends EventEmitter {
@@ -460,7 +697,46 @@ class SwiftAddonStub extends EventEmitter {
     this._eventListener = null;
     this._guestConnected = true;  // Linux: always "connected" since we run directly on host
     this._processes = new Map();
+    this._processStates = new Map();
     this._processIdCounter = 0;
+    this._quickAccessOverlayState = {
+      activeChatId: null,
+      isLoggedIn: false,
+      recentChats: [],
+      visible: false,
+    };
+    this._quickAccessDictationState = {
+      active: false,
+      language: 'en-US',
+    };
+    this._sessionStore = global.__coworkSessionStore || createSessionStore({
+      localAgentRoot: LOCAL_AGENT_ROOT,
+    });
+    this._sessionsApi = createSessionsApi({
+      authFileDescriptor: process.env.CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR || null,
+      authToken: process.env.CLAUDE_COWORK_SESSIONS_API_AUTH_TOKEN || process.env.CLAUDE_CODE_OAUTH_TOKEN || null,
+      baseUrl: process.env.CLAUDE_COWORK_SESSIONS_API_BASE_URL || process.env.CLAUDE_COWORK_SESSION_API_BASE_URL,
+      organizationUuid: process.env.CLAUDE_CODE_ORGANIZATION_UUID || null,
+      requestSync: typeof global.__coworkSessionsApiRequestSync === 'function'
+        ? global.__coworkSessionsApiRequestSync
+        : null,
+      trace,
+    });
+    this._sessionOrchestrator = createSessionOrchestrator({
+      appSupportRoot: CLAUDE_CONFIG_ROOT,
+      claudeVmRoots: DIRS.claudeVmRoots,
+      canonicalizePathForHostAccess,
+      canonicalizeVmPathStrict,
+      createMountSymlinks,
+      filterEnv,
+      findSessionName,
+      resolveClaudeBinaryPath,
+      sessionStore: this._sessionStore,
+      sessionsApi: this._sessionsApi,
+      sessionsBase: SESSIONS_BASE,
+      trace,
+      translateVmPathStrict,
+    });
 
     // Event callbacks for VM processes
     this._onStdout = null;
@@ -489,7 +765,62 @@ class SwiftAddonStub extends EventEmitter {
       isVisible: () => false,
       submit: (data) => {
         console.log('[claude-swift] quickAccess.submit()', data);
-      }
+      },
+      overlay: {
+        show: () => {
+          this._quickAccessOverlayState.visible = true;
+          trace('quickAccess.overlay.show()');
+        },
+        hide: () => {
+          this._quickAccessOverlayState.visible = false;
+          trace('quickAccess.overlay.hide()');
+        },
+        isVisible: () => this._quickAccessOverlayState.visible,
+        setActiveChatId: (chatId) => {
+          this._quickAccessOverlayState.activeChatId = (
+            typeof chatId === 'string' && chatId.trim() ? chatId : null
+          );
+          trace('quickAccess.overlay.setActiveChatId(' + String(this._quickAccessOverlayState.activeChatId) + ')');
+        },
+        setLoggedIn: (isLoggedIn) => {
+          this._quickAccessOverlayState.isLoggedIn = Boolean(isLoggedIn);
+          trace('quickAccess.overlay.setLoggedIn(' + String(this._quickAccessOverlayState.isLoggedIn) + ')');
+        },
+        setRecentChats: (recentChats, activeChatId = null) => {
+          this._quickAccessOverlayState.recentChats = Array.isArray(recentChats)
+            ? recentChats.slice()
+            : [];
+          this._quickAccessOverlayState.activeChatId = (
+            typeof activeChatId === 'string' && activeChatId.trim() ? activeChatId : null
+          );
+          trace(
+            'quickAccess.overlay.setRecentChats(count='
+              + this._quickAccessOverlayState.recentChats.length
+              + ', activeChatId='
+              + String(this._quickAccessOverlayState.activeChatId)
+              + ')'
+          );
+        },
+      },
+      dictation: {
+        start: () => {
+          this._quickAccessDictationState.active = true;
+          trace('quickAccess.dictation.start()');
+        },
+        stop: () => {
+          this._quickAccessDictationState.active = false;
+          trace('quickAccess.dictation.stop()');
+        },
+        isActive: () => this._quickAccessDictationState.active,
+        setLanguage: (language) => {
+          this._quickAccessDictationState.language = (
+            typeof language === 'string' && language.trim()
+              ? language.trim()
+              : this._quickAccessDictationState.language
+          );
+          trace('quickAccess.dictation.setLanguage(' + this._quickAccessDictationState.language + ')');
+        },
+      },
     };
 
     // Notifications
@@ -506,7 +837,7 @@ class SwiftAddonStub extends EventEmitter {
         try {
           const title = String((options && options.title) || 'Claude').substring(0, 200);
           const body = String((options && options.body) || '').substring(0, 1000);
-          // SECURITY: Use execFileSync with argument array to prevent command injection
+
           execFileSync('notify-send', [title, body], { timeout: 5000, stdio: 'ignore' });
         } catch (e) {
           // Notification failed - not critical
@@ -538,39 +869,69 @@ class SwiftAddonStub extends EventEmitter {
         // Could integrate with GTK recent files or track opened files
         return Promise.resolve([]);
       },
-      // Get list of open windows
+      // Get list of open windows — disabled for privacy (do not expose
+      // the user's desktop window list to AI sessions)
       getOpenWindows: () => {
-        console.log('[claude-swift] desktop.getOpenWindows()');
-        try {
-          // Try wmctrl first, fall back to empty
-          const { execFileSync } = require('child_process');
-          const output = execFileSync('wmctrl', ['-l'], { encoding: 'utf-8', timeout: 2000 });
-          const windows = output.trim().split('\n').filter(Boolean).map(line => {
-            const parts = line.split(/\s+/);
-            return {
-              id: parts[0],
-              desktop: parts[1],
-              title: parts.slice(3).join(' ')
-            };
-          });
-          return Promise.resolve(windows);
-        } catch (e) {
-          return Promise.resolve([]);
-        }
+        return Promise.resolve([]);
       },
       // Open file with default application
       openFile: (filePath) => {
         console.log('[claude-swift] desktop.openFile()', filePath);
-        // Translate /sessions/... paths to host paths
         let hostPath = filePath;
+        let translatedVmPath = null;
+        let sessionRoot = null;
         if (typeof filePath === 'string' && filePath.startsWith('/sessions/')) {
-          hostPath = path.join(SESSIONS_BASE, filePath.substring('/sessions/'.length));
-          console.log('[claude-swift] desktop.openFile() translated to:', hostPath);
+          try {
+            translatedVmPath = translateVmPathStrict(filePath);
+            sessionRoot = getSessionRootForVmPath(filePath);
+            hostPath = canonicalizeHostPath(translatedVmPath);
+          } catch (e) {
+            console.error('[claude-swift] openFile path error:', e.message);
+            return Promise.resolve(false);
+          }
+        } else {
+          hostPath = canonicalizeResolvableHostPath(filePath);
         }
+        console.log('[claude-swift] desktop.openFile() resolved to:', hostPath);
         try {
           const { execFile } = require('child_process');
-          execFile('xdg-open', [hostPath], (err) => {
-            if (err) console.error('[claude-swift] openFile error:', err.message);
+          let openTarget = hostPath;
+          let fallbackTarget = hostPath;
+          try {
+            const stats = fs.statSync(hostPath);
+            openTarget = canonicalizeResolvableHostPath(hostPath);
+            fallbackTarget = stats.isDirectory()
+              ? openTarget
+              : canonicalizeResolvableHostPath(path.dirname(hostPath));
+          } catch (err) {
+            if (translatedVmPath && sessionRoot) {
+              try {
+                openTarget = findNearestExistingAncestorWithin(path.dirname(translatedVmPath), sessionRoot);
+                fallbackTarget = openTarget;
+              } catch (fallbackErr) {
+                console.error('[claude-swift] openFile fallback error:', fallbackErr.message);
+                return Promise.resolve(false);
+              }
+            } else {
+              // For non-session paths, only fall back to immediate parent (not arbitrary ancestors)
+              const parentDir = path.dirname(hostPath);
+              try {
+                fs.accessSync(parentDir, fs.constants.R_OK);
+                openTarget = parentDir;
+                fallbackTarget = parentDir;
+              } catch (_) {
+                console.error('[claude-swift] openFile: target and parent missing:', hostPath);
+                return Promise.resolve(false);
+              }
+            }
+          }
+          execFile('xdg-open', [openTarget], (err) => {
+            if (err) {
+              console.error('[claude-swift] openFile error:', err.message);
+              if (fallbackTarget !== openTarget) {
+                execFile('xdg-open', [fallbackTarget], () => {});
+              }
+            }
           });
           return Promise.resolve(true);
         } catch (e) {
@@ -580,27 +941,67 @@ class SwiftAddonStub extends EventEmitter {
       // Reveal file in file manager
       revealFile: (filePath) => {
         console.log('[claude-swift] desktop.revealFile()', filePath);
-        // Translate /sessions/... paths to host paths
         let hostPath = filePath;
+        let translatedVmPath = null;
+        let sessionRoot = null;
         if (typeof filePath === 'string' && filePath.startsWith('/sessions/')) {
-          hostPath = path.join(SESSIONS_BASE, filePath.substring('/sessions/'.length));
-          console.log('[claude-swift] desktop.revealFile() translated to:', hostPath);
+          try {
+            translatedVmPath = translateVmPathStrict(filePath);
+            sessionRoot = getSessionRootForVmPath(filePath);
+            hostPath = canonicalizeHostPath(translatedVmPath);
+          } catch (e) {
+            console.error('[claude-swift] revealFile path error:', e.message);
+            return Promise.resolve(false);
+          }
+        } else {
+          hostPath = canonicalizeResolvableHostPath(filePath);
         }
+        console.log('[claude-swift] desktop.revealFile() resolved to:', hostPath);
         try {
           const { execFile } = require('child_process');
-          const dir = path.dirname(hostPath);
-          // Try freedesktop D-Bus interface first (works with Dolphin, Nautilus, Thunar, etc.)
-          execFile('dbus-send', [
-            '--session', '--dest=org.freedesktop.FileManager1',
-            '--type=method_call', '/org/freedesktop/FileManager1',
-            'org.freedesktop.FileManager1.ShowItems',
-            'array:string:file://' + hostPath, 'string:'
-          ], (err) => {
-            if (err) {
-              // Fall back to opening the directory
-              execFile('xdg-open', [dir], () => {});
+          let revealDir = hostPath;
+          let targetIsFile = false;
+          try {
+            const stats = fs.statSync(hostPath);
+            targetIsFile = stats.isFile();
+            revealDir = stats.isDirectory()
+              ? canonicalizeResolvableHostPath(hostPath)
+              : canonicalizeResolvableHostPath(path.dirname(hostPath));
+          } catch (err) {
+            if (translatedVmPath && sessionRoot) {
+              try {
+                revealDir = findNearestExistingAncestorWithin(path.dirname(translatedVmPath), sessionRoot);
+              } catch (fallbackErr) {
+                console.error('[claude-swift] revealFile fallback error:', fallbackErr.message);
+                return Promise.resolve(false);
+              }
+            } else {
+              // For non-session paths, only fall back to immediate parent (not arbitrary ancestors)
+              const parentDir = path.dirname(hostPath);
+              try {
+                fs.accessSync(parentDir, fs.constants.R_OK);
+                revealDir = parentDir;
+              } catch (_) {
+                console.error('[claude-swift] revealFile: target and parent missing:', hostPath);
+                return Promise.resolve(false);
+              }
             }
-          });
+          }
+          if (targetIsFile) {
+            // freedesktop FileManager1 works with Dolphin, Nautilus, Thunar, Nemo, etc.
+            execFile('dbus-send', [
+              '--session', '--dest=org.freedesktop.FileManager1',
+              '--type=method_call', '/org/freedesktop/FileManager1',
+              'org.freedesktop.FileManager1.ShowItems',
+              'array:string:' + require('url').pathToFileURL(hostPath).href, 'string:',
+            ], (err) => {
+              if (err) {
+                execFile('xdg-open', [revealDir], () => {});
+              }
+            });
+          } else {
+            execFile('xdg-open', [revealDir], () => {});
+          }
           return Promise.resolve(true);
         } catch (e) {
           return Promise.resolve(false);
@@ -609,12 +1010,18 @@ class SwiftAddonStub extends EventEmitter {
       // Preview file (Quick Look equivalent)
       previewFile: (filePath) => {
         console.log('[claude-swift] desktop.previewFile()', filePath);
-        // Translate /sessions/... paths to host paths
         let hostPath = filePath;
         if (typeof filePath === 'string' && filePath.startsWith('/sessions/')) {
-          hostPath = path.join(SESSIONS_BASE, filePath.substring('/sessions/'.length));
-          console.log('[claude-swift] desktop.previewFile() translated to:', hostPath);
+          try {
+            hostPath = canonicalizeVmPathStrict(filePath);
+          } catch (e) {
+            console.error('[claude-swift] previewFile path error:', e.message);
+            return Promise.resolve(false);
+          }
+        } else {
+          hostPath = canonicalizeResolvableHostPath(filePath);
         }
+        console.log('[claude-swift] desktop.previewFile() resolved to:', hostPath);
         try {
           const { execFile } = require('child_process');
           // Try gnome-sushi (GNOME Quick Look), then kioclient (KDE), fall back to xdg-open
@@ -659,13 +1066,15 @@ class SwiftAddonStub extends EventEmitter {
       console.log('[claude-swift] setThemeMode(' + mode + ')');
     };
 
-    // File system operations
+    // File system operations — canonicalize paths to resolve mount symlinks.
+    // Uses canonicalizePathForHostAccess so both /sessions/... VM paths and
+    // regular host paths are handled correctly.
     this.files = {
       // Read file contents
       read: (filePath) => {
         console.log('[claude-swift] files.read()', filePath);
         try {
-          const content = fs.readFileSync(filePath, 'utf-8');
+          const content = fs.readFileSync(canonicalizePathForHostAccess(filePath), 'utf-8');
           return Promise.resolve(content);
         } catch (e) {
           return Promise.reject(e);
@@ -675,7 +1084,7 @@ class SwiftAddonStub extends EventEmitter {
       write: (filePath, content) => {
         console.log('[claude-swift] files.write()', filePath);
         try {
-          fs.writeFileSync(filePath, content, 'utf-8');
+          fs.writeFileSync(canonicalizePathForHostAccess(filePath), content, 'utf-8');
           return Promise.resolve(true);
         } catch (e) {
           return Promise.reject(e);
@@ -683,13 +1092,13 @@ class SwiftAddonStub extends EventEmitter {
       },
       // Check if file exists
       exists: (filePath) => {
-        return Promise.resolve(fs.existsSync(filePath));
+        return Promise.resolve(fs.existsSync(canonicalizePathForHostAccess(filePath)));
       },
       // Get file stats
       stat: (filePath) => {
         console.log('[claude-swift] files.stat()', filePath);
         try {
-          const stats = fs.statSync(filePath);
+          const stats = fs.statSync(canonicalizePathForHostAccess(filePath));
           return Promise.resolve({
             size: stats.size,
             isFile: stats.isFile(),
@@ -706,12 +1115,14 @@ class SwiftAddonStub extends EventEmitter {
       list: (dirPath) => {
         console.log('[claude-swift] files.list()', dirPath);
         try {
-          const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+          const resolved = canonicalizePathForHostAccess(dirPath);
+          const returnedBasePath = (typeof dirPath === 'string' && dirPath.length > 0) ? dirPath : resolved;
+          const entries = fs.readdirSync(resolved, { withFileTypes: true });
           return Promise.resolve(entries.map(e => ({
             name: e.name,
             isFile: e.isFile(),
             isDirectory: e.isDirectory(),
-            path: path.join(dirPath, e.name)
+            path: path.join(returnedBasePath, e.name)
           })));
         } catch (e) {
           return Promise.reject(e);
@@ -721,34 +1132,21 @@ class SwiftAddonStub extends EventEmitter {
       watch: (filePath, callback) => {
         console.log('[claude-swift] files.watch()', filePath);
         try {
-          const watcher = fs.watch(filePath, (eventType, filename) => {
+          const watcher = fs.watch(canonicalizePathForHostAccess(filePath), (eventType, filename) => {
             callback({ type: eventType, filename });
           });
           return { close: () => watcher.close() };
         } catch (e) {
-          return { close: () => {} };
+          console.error('[claude-swift] files.watch() failed:', filePath, e.message);
+          throw e;
         }
       }
     };
 
-    // API object (credential management for web views)
+    // API object (general purpose)
     this.api = {
-      setCredentials: (cookies, headers, url) => {},
-    };
-
-    // Quick Access (Quick Entry overlay + dictation — macOS-only features)
-    this.quickAccess = {
-      overlay: {
-        setLoggedIn: (loggedIn) => {},
-        setRecentChats: (chats) => {},
-        setActiveChatId: (chatId) => {},
-        toggle: () => {},
-      },
-      dictation: {
-        setLanguage: (lang) => {},
-        show: () => {},
-        stop: () => {},
-        toggle: () => {},
+      setCredentials: (creds) => {
+        trace('api.setCredentials() called');
       },
     };
 
@@ -777,10 +1175,17 @@ class SwiftAddonStub extends EventEmitter {
         trace('vm.isSupported() called');
         return true;
       },
-      isGuestConnected: () => {
-        console.log('[claude-swift] vm.isGuestConnected() called - returning', self._guestConnected);
-        return self._guestConnected;
-      },
+      isGuestConnected: (() => {
+        let _lastLog = 0;
+        return () => {
+          const now = Date.now();
+          if (now - _lastLog > 60000) {
+            console.log('[claude-swift] vm.isGuestConnected() ->', self._guestConnected);
+            _lastLog = now;
+          }
+          return Promise.resolve(self._guestConnected);
+        };
+      })(),
       getRunningStatus: () => {
         const status = {
           running: true,
@@ -816,7 +1221,45 @@ class SwiftAddonStub extends EventEmitter {
       installSdk: async (subpath, version) => {
         console.log('[claude-swift] vm.installSdk() subpath=' + subpath + ' version=' + version);
         trace('vm.installSdk() subpath=' + subpath + ' version=' + version);
-        return { success: true };
+
+        const claudeConfigRoot = DIRS.claudeConfigRoot;
+        const targetDir = path.join('/', subpath, version);
+        const targetBin = path.join(targetDir, 'claude');
+
+        if (!targetDir.startsWith(claudeConfigRoot + '/')) {
+          trace('vm.installSdk() REJECTED: subpath resolves outside Claude config: ' + targetDir);
+          return { success: false, error: 'Install path outside allowed directory' };
+        }
+
+        try {
+          fs.accessSync(targetBin, fs.constants.X_OK);
+          fs.accessSync(path.join(targetDir, '.verified'));
+          trace('vm.installSdk() already installed at ' + targetBin);
+          return { success: true };
+        } catch {}
+
+        // Use real arch, not spoofed (process.arch is spoofed to arm64 for macOS compat)
+        const realArch = require('child_process').execFileSync('uname', ['-m'], { encoding: 'utf8' }).trim();
+        const arch = realArch === 'aarch64' ? 'linux-arm64' : 'linux-x64';
+        const url = 'https://downloads.claude.ai/claude-code-releases/' + encodeURIComponent(version) + '/' + arch + '/claude.zst';
+        console.log('[claude-swift] Downloading SDK binary from ' + url);
+        trace('vm.installSdk() downloading ' + url + ' -> ' + targetBin);
+
+        try {
+          fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+          execFileSync('curl', ['-sfL', '-o', targetBin + '.zst', url], { timeout: 120000 });
+          execFileSync('zstd', ['-d', '-f', targetBin + '.zst', '-o', targetBin], { timeout: 30000 });
+          fs.unlinkSync(targetBin + '.zst');
+          fs.chmodSync(targetBin, 0o755);
+          fs.writeFileSync(path.join(targetDir, '.verified'), '');
+          console.log('[claude-swift] SDK binary installed at ' + targetBin);
+          return { success: true };
+        } catch (e) {
+          console.error('[claude-swift] vm.installSdk() download failed:', e.message);
+          trace('vm.installSdk() FAILED: ' + e.message);
+          try { fs.unlinkSync(targetBin + '.zst'); } catch {}
+          return { success: false, error: e.message };
+        }
       },
 
       // Check VM download/install status
@@ -861,128 +1304,73 @@ class SwiftAddonStub extends EventEmitter {
         trace('vm.spawn() additionalMounts=' + JSON.stringify(additionalMounts));
         trace('vm.spawn() isResume=' + isResume);
         trace('vm.spawn() sharedCwdPath=' + sharedCwdPath);
-
-        // Extract session name and create mount symlinks BEFORE translating paths
-        const sessionName = extractSessionName(processName, args);
-        if (sessionName && additionalMounts) {
-          trace('Creating mount symlinks for session: ' + sessionName);
-          createMountSymlinks(sessionName, additionalMounts);
-        } else {
-          trace('Skipping mount symlink creation: sessionName=' + sessionName + ', hasAdditionalMounts=' + !!additionalMounts);
+        // device_bash from a linked claude.ai chat ("rcw-<session>"): always
+        // sandboxed, never through the host-path translation below. See
+        // cowork/bridge_sandbox.js.
+        const bridgeSpawn = classifyBridgeSpawn({ processName, command, args, options });
+        if (bridgeSpawn) {
+          return self._spawnBridge(id, processName, bridgeSpawn, envVars, additionalMounts);
         }
-
-        // SECURITY: Validate and normalize command to the resolved binary.
-        // The asar typically sends /usr/local/bin/claude (the macOS VM path),
-        // but future versions or distro configs may send 'claude' bare or an
-        // absolute path that already exists.  All accepted forms are funneled
-        // through resolveClaudeBinaryPath() so the actual binary on this host
-        // is always what runs.
-        const home = os.homedir();
-        const allowedPrefixes = [
-          path.join(APP_SUPPORT_ROOT, 'claude-code-vm'),
-          path.join(home, '.local/bin/'),
-          path.join(home, '.local/share/claude/'),
-          path.join(home, '.npm-global/bin/'),
-          path.join(home, '.linuxbrew/bin/'),
-          '/home/linuxbrew/.linuxbrew/bin/',
-          '/usr/local/bin/',
-          '/usr/bin/',
-          '/snap/bin/',
-        ];
-
-        const normalizedCommand = (typeof command === 'string' || command instanceof String)
-          ? String(command).trim()
-          : '';
-        const commandBasename = normalizedCommand ? path.basename(normalizedCommand) : '';
-
-        let hostCommand;
-        if (
-          normalizedCommand === '/usr/local/bin/claude' ||
-          normalizedCommand === 'claude' ||
-          commandBasename === 'claude'
-        ) {
-          // Standard paths -- resolve to the real host binary
-          hostCommand = resolveClaudeBinaryPath();
-          trace('Translated command: ' + normalizedCommand + ' -> ' + hostCommand);
-        } else if (allowedPrefixes.some(prefix => normalizedCommand.startsWith(prefix))) {
-          // Already an allowed absolute path -- verify it exists, else resolve
-          if (fs.existsSync(normalizedCommand)) {
-            hostCommand = normalizedCommand;
-            trace('Command is an allowed absolute path: ' + normalizedCommand);
-          } else {
-            hostCommand = resolveClaudeBinaryPath();
-            trace('Allowed absolute path missing, resolved: ' + normalizedCommand + ' -> ' + hostCommand);
-          }
-        } else {
-          // SECURITY: Reject anything outside the allowlist
-          trace('SECURITY: Unexpected command blocked: "' + String(command) + '" (type=' + typeof command + ')');
-          if (self._onError) self._onError(id, 'Unexpected command: ' + String(command), '');
-          return { success: false, error: 'Unexpected command' };
-        }
-
-        // SECURITY: Verify resolved binary is in expected location
-        const commandIsAllowed = hostCommand === 'claude' ||
-          allowedPrefixes.some(prefix => hostCommand.startsWith(prefix));
-        if (!commandIsAllowed) {
-          trace('SECURITY: Command outside allowed directories: ' + hostCommand);
-          if (self._onError) self._onError(id, 'Invalid binary path', '');
-          return { success: false, error: 'Invalid binary path' };
-        }
-
-        // Translate VM paths in args with path traversal protection
-        let hostArgs = (args || []).map(arg => {
-          if (typeof arg === 'string' && arg.startsWith('/sessions/')) {
-            // Extract session path component
-            const sessionPath = arg.substring('/sessions/'.length);
-
-            // SECURITY: Validate no path traversal
-            if (sessionPath.includes('..') || !isPathSafe(SESSIONS_BASE, sessionPath)) {
-              trace('SECURITY: Path traversal blocked: ' + arg);
-              return arg; // Return original (will fail gracefully)
-            }
-
-            const translated = path.join(SESSIONS_BASE, sessionPath);
-            trace('Translated arg: ' + arg + ' -> ' + translated);
-            return translated;
-          }
-          return arg;
+        const preparedSpawn = self._sessionOrchestrator.prepareVmSpawn({
+          processId: id,
+          processName,
+          command,
+          args,
+          envVars,
+          additionalMounts,
+          sharedCwdPath,
+          onError: self._onError,
         });
-
-        // Filter out --add-dir args pointing to .asar files (not valid project dirs on Linux)
-        let filteredArgs = [];
-        for (let i = 0; i < hostArgs.length; i++) {
-          if (hostArgs[i] === '--add-dir' && i + 1 < hostArgs.length && hostArgs[i + 1].endsWith('.asar')) {
-            trace('Filtered out --add-dir for asar: ' + hostArgs[i + 1]);
-            i++; // skip the next arg too
-            continue;
-          }
-          filteredArgs.push(hostArgs[i]);
-        }
-        hostArgs = filteredArgs;
-
-        // Ensure sessions directory exists with secure permissions
-        try {
-          if (!fs.existsSync(SESSIONS_BASE)) {
-            fs.mkdirSync(SESSIONS_BASE, { recursive: true, mode: 0o700 });
-            trace('Created sessions dir: ' + SESSIONS_BASE);
-          }
-        } catch (e) {
-          trace('Failed to create sessions dir: ' + e.message);
+        // The asar (v1.5xx+) treats vm.spawn()'s return value as a Promise:
+        //   const o = vm.spawn(...); o.catch(()=>{});
+        //   await Promise.race([o, waitForExit()]);
+        //   const { failedMounts = [] } = await o;
+        // Returning a plain object here makes the app crash with
+        //   "o.catch is not a function"
+        // on every workspace bash command (resume/create/re-resume all fail).
+        // So spawn must resolve to an object exposing `failedMounts`, and
+        // reject when the process cannot be launched so the error surfaces
+        // instead of hanging until the 30s oneshot timeout.
+        if (!preparedSpawn.success) {
+          return Promise.reject(Object.assign(
+            new Error(preparedSpawn.error || 'spawn preparation failed'),
+            { failedMounts: [] }
+          ));
         }
 
-        // Translate sharedCwdPath if it's a VM path
-        let hostCwdPath = sharedCwdPath;
-        if (typeof sharedCwdPath === 'string' && sharedCwdPath.startsWith('/sessions/')) {
-          const sessionPath = sharedCwdPath.substring('/sessions/'.length);
-          if (!sessionPath.includes('..') && isPathSafe(SESSIONS_BASE, sessionPath)) {
-            hostCwdPath = path.join(SESSIONS_BASE, sessionPath);
-            trace('Translated sharedCwdPath: ' + sharedCwdPath + ' -> ' + hostCwdPath);
-          }
-        }
-        trace('vm.spawn() sharedCwdPath=' + sharedCwdPath + ' hostCwdPath=' + hostCwdPath);
+        console.log('[claude-swift] vm.spawn() id=' + id + ' cmd=' + preparedSpawn.command);
+        const spawnResult = self.spawn(
+          id,
+          processName,
+          preparedSpawn.command,
+          preparedSpawn.args,
+          options,
+          preparedSpawn.envVars,
+          additionalMounts,
+          isResume,
+          allowedDomains,
+          preparedSpawn.sharedCwdPath
+        );
 
-        console.log('[claude-swift] vm.spawn() id=' + id + ' cmd=' + hostCommand);
-        return self.spawn(id, processName, hostCommand, hostArgs, options, envVars, additionalMounts, isResume, allowedDomains, hostCwdPath);
+        if (!spawnResult || spawnResult.success !== true) {
+          return Promise.reject(Object.assign(
+            new Error((spawnResult && spawnResult.error) || 'spawn failed'),
+            { failedMounts: [] }
+          ));
+        }
+
+        // Resolve to the shape the asar destructures ({ failedMounts }).
+        // Critical mount failures already reject above via preparedSpawn;
+        // non-critical mounts are best-effort, so report none failed here.
+        const resolved = { ...spawnResult, failedMounts: [] };
+        // Hybrid: also expose success/pid synchronously so existing callers
+        // and the node test harness (which read spawnResult.success right
+        // after the call) keep working without awaiting.
+        const spawnPromise = Promise.resolve(resolved);
+        spawnPromise.success = spawnResult.success;
+        spawnPromise.pid = spawnResult.pid;
+        spawnPromise.failedMounts = resolved.failedMounts;
+        return spawnPromise;
       },
 
       kill: (id, signal) => {
@@ -993,6 +1381,10 @@ class SwiftAddonStub extends EventEmitter {
       writeStdin: (id, data) => {
         console.log('[claude-swift] vm.writeStdin(' + id + ')');
         return Promise.resolve(self.writeToProcess(id, data));
+      },
+
+      isProcessRunning: (id) => {
+        return Promise.resolve(self.isProcessRunning(id));
       },
 
       start: () => {
@@ -1023,15 +1415,10 @@ class SwiftAddonStub extends EventEmitter {
       readFile: async (sessionName, vmPath) => {
         trace('vm.readFile() sessionName=' + sessionName + ' vmPath=' + vmPath);
 
-        // Translate VM path to host path
+        // Translate VM path to host path and resolve symlinks
         let hostPath = vmPath;
         if (typeof vmPath === 'string' && vmPath.startsWith('/sessions/')) {
-          const sessionPath = vmPath.substring('/sessions/'.length);
-          if (sessionPath.includes('..') || !isPathSafe(SESSIONS_BASE, sessionPath)) {
-            trace('SECURITY: Path traversal blocked in readFile: ' + vmPath);
-            throw new Error('Invalid path');
-          }
-          hostPath = path.join(SESSIONS_BASE, sessionPath);
+          hostPath = canonicalizeVmPathStrict(vmPath);
         }
 
         trace('vm.readFile() translated to: ' + hostPath);
@@ -1054,15 +1441,10 @@ class SwiftAddonStub extends EventEmitter {
       writeFile: async (sessionName, vmPath, base64Content) => {
         trace('vm.writeFile() sessionName=' + sessionName + ' vmPath=' + vmPath);
 
-        // Translate VM path to host path
+        // Translate VM path to host path and resolve symlinks
         let hostPath = vmPath;
         if (typeof vmPath === 'string' && vmPath.startsWith('/sessions/')) {
-          const sessionPath = vmPath.substring('/sessions/'.length);
-          if (sessionPath.includes('..') || !isPathSafe(SESSIONS_BASE, sessionPath)) {
-            trace('SECURITY: Path traversal blocked in writeFile: ' + vmPath);
-            throw new Error('Invalid path');
-          }
-          hostPath = path.join(SESSIONS_BASE, sessionPath);
+          hostPath = canonicalizeVmPathStrict(vmPath);
         }
 
         trace('vm.writeFile() translated to: ' + hostPath);
@@ -1094,6 +1476,15 @@ class SwiftAddonStub extends EventEmitter {
       /**
        * Enable/disable debug logging
        */
+      setGuestRequestCallback: (callback) => {
+        trace('vm.setGuestRequestCallback() registered');
+        self._guestRequestCallback = callback;
+      },
+
+      sendGuestResponse: async (id, resultJson, error) => {
+        trace('vm.sendGuestResponse() id=' + id);
+      },
+
       setDebugLogging: (enabled) => {
         console.log('[claude-swift] vm.setDebugLogging(' + enabled + ')');
         // In our stub, this is controlled by env var, so we just log
@@ -1108,6 +1499,7 @@ class SwiftAddonStub extends EventEmitter {
           try { entry[1].kill('SIGTERM'); } catch (e) {}
         }
         self._processes.clear();
+        self._processStates.clear();
         self._guestConnected = false;
         self._emit('guestConnectionChanged', { connected: false });
         return { success: true };
@@ -1128,7 +1520,7 @@ class SwiftAddonStub extends EventEmitter {
        * applications:
        *   - Claude Desktop (Electron renderer) manages its own OAuth session
        *   - Claude Code CLI authenticates independently via CLAUDE_CODE_OAUTH_TOKEN
-       *     passed in spawn envVars (see filterEnv / CREDENTIAL_EXEMPT_KEYS above)
+       *     passed in spawn envVars (admitted by filterEnv in cowork/env_filter.js)
        *
        * This stub exists solely to satisfy the IPC contract — the renderer
        * expects a response on this channel. Removing it would crash the app.
@@ -1154,47 +1546,45 @@ class SwiftAddonStub extends EventEmitter {
         trace('vm.mountPath() processId=' + processId + ' subpath=' + subpath + ' pathName=' + pathName + ' mode=' + mode);
         console.log('[claude-swift] vm.mountPath() processId=' + processId + ' subpath=' + subpath + ' mode=' + mode);
 
-        // Translate VM path to host path
-        if (typeof pathName === 'string' && pathName.startsWith('/sessions/')) {
-          const sessionPath = pathName.substring('/sessions/'.length);
+        let hostPath;
+        try {
+          hostPath = canonicalizePathForHostAccess(pathName);
+        } catch (e) {
+          trace('vm.mountPath() error canonicalizing pathName: ' + e.message);
+          throw e;
+        }
 
-          // SECURITY: Validate no path traversal
-          if (sessionPath.includes('..') || !isPathSafe(SESSIONS_BASE, sessionPath)) {
-            trace('SECURITY: Path traversal blocked in mountPath: ' + pathName);
-            throw new Error('Invalid path');
+        if (typeof hostPath !== 'string' || !path.isAbsolute(hostPath)) {
+          trace('vm.mountPath() error: pathName is not an absolute host path');
+          throw new Error('Invalid pathName: must be an absolute path');
+        }
+
+        trace('vm.mountPath() translated to: ' + hostPath);
+
+        // Ensure parent directory exists
+        try {
+          const dir = path.dirname(hostPath);
+          if (!fs.existsSync(dir)) {
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            trace('vm.mountPath() created parent directory: ' + dir);
           }
+        } catch (e) {
+          trace('vm.mountPath() error creating parent directory: ' + e.message);
+          throw e;
+        }
 
-          const hostPath = path.join(SESSIONS_BASE, sessionPath);
-          trace('vm.mountPath() translated to: ' + hostPath);
-
-          // Ensure parent directory exists
-          try {
-            const dir = path.dirname(hostPath);
-            if (!fs.existsSync(dir)) {
-              fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-              trace('vm.mountPath() created parent directory: ' + dir);
-            }
-          } catch (e) {
-            trace('vm.mountPath() error creating parent directory: ' + e.message);
-            throw e;
+        // Create the mount point (directory or symlink as needed)
+        try {
+          if (!fs.existsSync(hostPath)) {
+            // Create directory with appropriate permissions based on mode
+            const dirMode = mode === 'ro' ? 0o500 : 0o700;
+            fs.mkdirSync(hostPath, { recursive: true, mode: dirMode });
+            trace('vm.mountPath() created mount point: ' + hostPath + ' (mode: ' + mode + ')');
           }
-
-          // Create the mount point (directory or symlink as needed)
-          try {
-            if (!fs.existsSync(hostPath)) {
-              // Create directory with appropriate permissions based on mode
-              const dirMode = mode === 'ro' ? 0o500 : 0o700;
-              fs.mkdirSync(hostPath, { recursive: true, mode: dirMode });
-              trace('vm.mountPath() created mount point: ' + hostPath + ' (mode: ' + mode + ')');
-            }
-            return { success: true };
-          } catch (e) {
-            trace('vm.mountPath() error: ' + e.message);
-            throw e;
-          }
-        } else {
-          trace('vm.mountPath() error: pathName does not start with /sessions/');
-          throw new Error('Invalid pathName: must start with /sessions/');
+          return { success: true };
+        } catch (e) {
+          trace('vm.mountPath() error: ' + e.message);
+          throw e;
         }
       }
     };
@@ -1223,7 +1613,7 @@ class SwiftAddonStub extends EventEmitter {
 
   async installSdk(subpath, version) {
     console.log('[claude-swift] installSdk() subpath=' + subpath + ' version=' + version);
-    return { success: true };
+    return this.vm.installSdk(subpath, version);
   }
 
   kill(id, signal) {
@@ -1242,93 +1632,44 @@ class SwiftAddonStub extends EventEmitter {
       const authKeys = Object.keys(envVars).filter(k => /ANTHROPIC|AUTH|TOKEN|API_KEY|OAUTH/i.test(k));
       if (authKeys.length > 0) {
         trace('spawn envVars auth keys from asar: ' + authKeys.join(', '));
+        const oauthVal = envVars.CLAUDE_CODE_OAUTH_TOKEN;
+        if (typeof oauthVal === 'string') {
+          trace('spawn OAUTH_TOKEN: present (len=' + oauthVal.length + ')');
+        }
       }
       trace('spawn envVars keys from asar: ' + Object.keys(envVars).join(', '));
     }
     try {
-      // Translate VM paths (/sessions/...) in env vars to host paths
-      // The asar passes CLAUDE_CONFIG_DIR as a VM-internal path like
-      // /sessions/<name>/mnt/.claude but the CLI runs directly on the host,
-      // so we need to translate to the real host path which follows the
-      // symlink to ~/.config/Claude/local-agent-mode-sessions/.../.claude
-      if (envVars && typeof envVars === 'object') {
-        for (const key of Object.keys(envVars)) {
-          const val = envVars[key];
-          if (typeof val === 'string' && val.startsWith('/sessions/')) {
-            const sessionPath = val.substring('/sessions/'.length);
-            if (!sessionPath.includes('..') && isPathSafe(SESSIONS_BASE, sessionPath)) {
-              const translated = path.join(SESSIONS_BASE, sessionPath);
-              trace('Translated envVar ' + key + ': ' + val + ' -> ' + translated);
-              envVars[key] = translated;
-            }
-          }
-        }
-      }
-
-      // SECURITY: Filter environment variables
-      const env = filterEnv(process.env, envVars);
-      // IMPORTANT: Do NOT add auth fixup code here.
-      // The asar passes CLAUDE_CODE_OAUTH_TOKEN in envVars, which filterEnv
-      // merges via Object.assign. The CLI handles this token through its own
-      // internal OAuth code path. Injecting ANTHROPIC_AUTH_TOKEN bypasses
-      // that path and causes a 401 ("OAuth authentication not supported").
-      // See CLAUDE.md "Critical: Auth Flow" for full explanation.
-      const cwd = sharedCwdPath || (options && options.cwd) || process.cwd();
-      const proc = nodeSpawn(command, args || [], Object.assign({ cwd: cwd, env: env, stdio: ['pipe', 'pipe', 'pipe'] }, options || {}));
-      this._processes.set(id, proc);
-
-      const self = this;
-      let stdoutBuffer = '';
-      let stderrBuffer = '';
-
-      if (proc.stdout) {
-        proc.stdout.on('data', function(data) {
-          stdoutBuffer += data.toString();
-          const lines = stdoutBuffer.split('\n');
-          stdoutBuffer = lines.pop();
-          for (const line of lines) {
-            if (line.trim() && self._onStdout) {
-              if (TRACE_IO) {
-                trace('stdout line: ' + line.substring(0, 500) + (line.length > 500 ? '...' : ''));
-              }
-              self._onStdout(id, line + '\n');
-            }
-          }
-        });
-      }
-      if (proc.stderr) {
-        proc.stderr.on('data', function(data) {
-          stderrBuffer += data.toString();
-          const lines = stderrBuffer.split('\n');
-          stderrBuffer = lines.pop();
-          for (const line of lines) {
-            if (line.trim() && self._onStderr) {
-              if (TRACE_IO) {
-                trace('stderr line: ' + line.substring(0, 200) + (line.length > 200 ? '...' : ''));
-              }
-              self._onStderr(id, line + '\n');
-            }
-          }
-        });
-      }
-      proc.on('exit', function(code, signal) {
-        if (stdoutBuffer.trim() && self._onStdout) {
-          self._onStdout(id, stdoutBuffer);
-        }
-        if (stderrBuffer.trim() && self._onStderr) {
-          self._onStderr(id, stderrBuffer);
-        }
-        console.log('[claude-swift] Process ' + id + ' exited: code=' + code + ' signal=' + signal);
-        trace('Process ' + id + ' exited: code=' + code);
-        if (self._onExit) self._onExit(id, code || 0, signal || '');
-        self._processes.delete(id);
-      });
-      proc.on('error', function(err) {
-        console.error('[claude-swift] Process ' + id + ' error:', err);
-        if (self._onError) self._onError(id, err.message, err.stack);
-      });
-
-      return { success: true, pid: proc.pid };
+      const translatedArgs = Array.isArray(args)
+        ? args.map(a => typeof a === 'string' ? translateVmPathsInString(a) : a)
+        : [];
+      const translatedEnvVars = envVars && typeof envVars === 'object'
+        ? Object.fromEntries(Object.entries(envVars).map(([k, v]) =>
+            [k, typeof v === 'string' ? translateVmPathsInString(v) : v]))
+        : {};
+      const processState = {
+        id,
+        processName,
+        command,
+        args: translatedArgs,
+        options: options && typeof options === 'object' ? { ...options } : {},
+        envVars: translatedEnvVars,
+        additionalMounts,
+        allowedDomains,
+        sharedCwdPath,
+        retryCount: 0,
+        stdinHistory: [],
+        stdinHistoryBytes: 0,
+        deferredResultLine: null,
+        hadFirstResponse: false,
+        attemptedResume: false,
+        completedSuccessfully: false,
+        continuityPlan: null,
+        latestCliSessionId: null,
+        stdoutSeq: 0,
+      };
+      this._processStates.set(id, processState);
+      return this._startManagedProcess(processState);
     } catch (err) {
       console.error('[claude-swift] spawn error:', err);
       if (this._onError) this._onError(id, err.message, err.stack);
@@ -1339,12 +1680,386 @@ class SwiftAddonStub extends EventEmitter {
   spawnSync(command, args, options) {
     console.log('[claude-swift] spawnSync() cmd=' + command);
     try {
-      const result = nodeSpawnSync(command, args || [], Object.assign({ encoding: 'utf-8' }, options || {}));
+      const { cwd: optCwd, env: optEnv, ...safeOptions } = (options || {});
+      const cwd = canonicalizePathForHostAccess(optCwd || process.cwd());
+      // Intentionally inherit process.env here. The asar does not pass its
+      // filtered LocalAgentMode envVars through spawnSync(), so ignoring
+      // options.env preserves the existing behavior while still blocking
+      // callers from overriding the canonicalized cwd.
+      if (optEnv && typeof optEnv === 'object') {
+        trace('WARNING: spawnSync() ignoring options.env override');
+      }
+      const translatedArgs = Array.isArray(args)
+        ? args.map(a => typeof a === 'string' ? translateVmPathsInString(a) : a)
+        : [];
+      const result = nodeSpawnSync(command, translatedArgs, { encoding: 'utf-8', cwd, ...safeOptions });
       return { stdout: result.stdout, stderr: result.stderr, status: result.status, signal: result.signal, error: result.error };
     } catch (err) {
       console.error('[claude-swift] spawnSync error:', err);
       return { error: err, status: 1 };
     }
+  }
+
+  // A device_bash call. Built by cowork/bridge_sandbox.js; refusals are
+  // reported as the command's own output (exit 126, nothing ran) so the chat
+  // sees why instead of a generic workspace failure.
+  _spawnBridge(id, processName, bridgeSpawn, envVars, additionalMounts) {
+    let plan = null;
+    let refusal = bridgeSpawn.ok ? null : bridgeSpawn.reason;
+    if (!refusal) {
+      try {
+        plan = planBridgeSpawn({
+          processName,
+          script: bridgeSpawn.script,
+          additionalMounts,
+          appEnv: envVars,
+          sandboxProbe: probeBridgeSandbox,
+          log: (m) => trace('[bridge-sandbox] ' + redactHomeDir(String(m))),
+        });
+      } catch (e) {
+        refusal = e && e.message ? e.message : String(e);
+      }
+    }
+    let command;
+    let args;
+    let failedMounts = [];
+    // The plan binds folders by open descriptor; bwrap gets them as fds 3...
+    let extraFds = [];
+    if (plan) {
+      const s = plan.summary;
+      trace('[bridge-sandbox] ' + processName + ' mounts=' + (s.mounts.join(',') || '(none)')
+        + ' network=' + (s.network ? 'on' : 'off')
+        + (s.network ? ' abstractUnixSockets=' + (s.scopedAbstractUnix ? 'scoped' : 'not-scoped') : '')
+        + ' deleteGuard=' + (s.landlock ? 'landlock' : 'n/a')
+        + ' readOnlyFiles=' + (s.readOnlyFiles.join(',') || '(none)')
+        + ' failedMounts=' + (plan.failedMounts.join(',') || '(none)'));
+      command = plan.command;
+      args = plan.args;
+      failedMounts = plan.failedMounts;
+      extraFds = plan.passFds;
+    } else {
+      trace('[bridge-sandbox] refused ' + processName + ': ' + refusal);
+      console.warn('[bridge-sandbox] refused device_bash: ' + refusal);
+      command = '/usr/bin/bash';
+      args = ['-c', 'printf "[bridge-sandbox] %s\\nNothing was run.\\n" "$1" >&2; exit 126', 'bridge-sandbox', String(refusal)];
+    }
+
+    const processState = {
+      id, processName, command, args, options: {}, envVars: {}, additionalMounts,
+      allowedDomains: [], sharedCwdPath: null, retryCount: 0, stdinHistory: [],
+      stdinHistoryBytes: 0, deferredResultLine: null, hadFirstResponse: false,
+      attemptedResume: false, completedSuccessfully: false, continuityPlan: null,
+      latestCliSessionId: null, stdoutSeq: 0, bridge: true,
+    };
+    this._processStates.set(id, processState);
+    let proc;
+    try {
+      proc = nodeSpawn(command, args, {
+        cwd: '/',
+        env: { PATH: '/usr/bin:/bin', LANG: process.env.LANG || 'C.UTF-8' },
+        stdio: ['pipe', 'pipe', 'pipe', ...extraFds],
+      });
+    } catch (e) {
+      this._processStates.delete(id);
+      return Promise.reject(Object.assign(new Error('bridge sandbox failed to start: ' + e.message), { failedMounts: [] }));
+    } finally {
+      // bwrap holds its own copies now (or never started); ours must not
+      // leak in this long-lived process.
+      if (plan) plan.release();
+    }
+    this._processes.set(id, proc);
+    this._attachProcessListeners(processState, proc);
+    const resolved = { success: true, pid: proc.pid, failedMounts };
+    const p = Promise.resolve(resolved);
+    p.success = true;
+    p.pid = proc.pid;
+    p.failedMounts = failedMounts;
+    return p;
+  }
+
+  _startManagedProcess(processState) {
+    const spawnContext = this._sessionOrchestrator.buildSpawnOptions({
+      processId: processState.id,
+      options: processState.options,
+      envVars: processState.envVars,
+      sharedCwdPath: processState.sharedCwdPath,
+      onError: this._onError,
+    });
+    if (!spawnContext.success) {
+      return spawnContext;
+    }
+
+    processState.envVars = spawnContext.envVars;
+    processState.sharedCwdPath = spawnContext.spawnOptions.cwd || processState.sharedCwdPath;
+    processState.attemptedResume = Array.isArray(processState.args) && processState.args.includes('--resume');
+    processState.hadFirstResponse = false;
+    processState.completedSuccessfully = false;
+    processState.latestCliSessionId = null;
+    processState.deferredResultLine = null;
+    processState.stdoutSeq = 0;
+
+    // Optional bwrap sandbox (CLAUDE_COWORK_SANDBOX=1), profile in
+    // cowork/process_manager.js. It used to be required here with one `../`
+    // too few, from inside a try/catch that swallowed the MODULE_NOT_FOUND,
+    // so setting the variable silently did nothing. Required at the same
+    // depth as every other cowork module now, and fail-closed: a requested
+    // sandbox that cannot be built refuses the spawn instead of skipping it.
+    let spawnCmd = processState.command;
+    let spawnArgs = processState.args || [];
+    let wrapped = null;
+    try {
+      wrapped = wrapWithBwrap(spawnCmd, spawnArgs, {
+        cwd: spawnContext.spawnOptions && spawnContext.spawnOptions.cwd,
+        env: spawnContext.spawnOptions && spawnContext.spawnOptions.env,
+        additionalMounts: processState.additionalMounts,
+      });
+    } catch (sandboxErr) {
+      console.error('[sandbox] ' + sandboxErr.message);
+      trace('[sandbox] refused spawn: ' + sandboxErr.message);
+      if (this._onError) this._onError(processState.id, sandboxErr.message, '');
+      return { success: false, error: sandboxErr.message };
+    }
+    if (wrapped) {
+      const s = wrapped.summary;
+      const show = (list) => list.map((p) => redactHomeDir(p)).join(', ') || '(none)';
+      console.log('[sandbox] bwrap: writable ' + show(s.writable) + '; read-only ' + show(s.readOnly) + '; hidden ' + show(s.hidden));
+      trace('[sandbox] bwrap argv: ' + JSON.stringify(wrapped.args.map((a) => redactHomeDir(String(a)))));
+      spawnCmd = wrapped.command;
+      spawnArgs = wrapped.args;
+    }
+    const proc = nodeSpawn(spawnCmd, spawnArgs, spawnContext.spawnOptions);
+    this._processes.set(processState.id, proc);
+    this._attachProcessListeners(processState, proc);
+
+    if (processState.retryCount > 0 && processState.stdinHistory.length > 0 && proc.stdin) {
+      const retryInput = this._buildRetryInput(processState);
+      if (retryInput !== null && retryInput !== undefined) {
+        proc.stdin.write(retryInput);
+      }
+    }
+
+    return { success: true, pid: proc.pid };
+  }
+
+  _buildRetryInput(processState) {
+    if (!processState || !Array.isArray(processState.stdinHistory) || processState.stdinHistory.length === 0) {
+      return null;
+    }
+
+    const args = Array.isArray(processState.args) ? processState.args : [];
+    const inputFormatIndex = args.indexOf('--input-format');
+    const inputFormat = inputFormatIndex >= 0 ? args[inputFormatIndex + 1] : null;
+    const allowsPlaintextContinuity = inputFormat !== 'stream-json';
+
+    if (
+      allowsPlaintextContinuity &&
+      processState.continuityPlan &&
+      processState.continuityPlan.strategy === 'transcript_hydration_prompt'
+    ) {
+      const stdinText = processState.stdinHistory.map((chunk) => {
+        if (typeof chunk === 'string') {
+          return chunk;
+        }
+        if (Buffer.isBuffer(chunk)) {
+          return chunk.toString('utf8');
+        }
+        return null;
+      });
+
+      if (stdinText.every((chunk) => typeof chunk === 'string')) {
+        trace('Applying orchestrator continuity retry plan for process ' + processState.id);
+        return processState.continuityPlan.hydratedPrompt + stdinText.join('');
+      }
+    }
+    if (
+      !allowsPlaintextContinuity &&
+      processState.continuityPlan &&
+      processState.continuityPlan.strategy === 'transcript_hydration_prompt'
+    ) {
+      trace(
+        'Skipping plaintext continuity hydration for process ' + processState.id
+          + ' due to incompatible input format: ' + String(inputFormat || 'unknown')
+      );
+    }
+
+    trace('Replaying ' + processState.stdinHistory.length + ' stdin chunks after fresh retry for process ' + processState.id);
+    return Buffer.concat(processState.stdinHistory.map((chunk) => (
+      Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+    )));
+  }
+
+  _attachProcessListeners(processState, proc) {
+    const self = this;
+    let stdoutBuffer = '';
+    let stderrBuffer = '';
+
+    if (proc.stdin) {
+      proc.stdin.on('error', (err) => {
+        if (err.code !== 'EPIPE') trace('stdin error for process ' + processState.id + ': ' + err.message);
+      });
+    }
+
+    if (proc.stdout) {
+      proc.stdout.on('data', function(data) {
+        stdoutBuffer += data.toString();
+        const lines = stdoutBuffer.split('\n');
+        stdoutBuffer = lines.pop();
+        for (const line of lines) {
+          self._handleProcessStdoutLine(processState, line);
+        }
+      });
+    }
+    if (proc.stderr) {
+      proc.stderr.on('data', function(data) {
+        stderrBuffer += data.toString();
+        const lines = stderrBuffer.split('\n');
+        stderrBuffer = lines.pop();
+        for (const line of lines) {
+          if (line.trim() && self._onStderr) {
+            if (TRACE_IO) {
+              trace('stderr line: ' + line.substring(0, 200) + (line.length > 200 ? '...' : ''));
+            }
+            self._onStderr(processState.id, line + '\n');
+          }
+        }
+      });
+    }
+    proc.on('exit', function(code, signal) {
+      if (stdoutBuffer.trim()) {
+        self._handleProcessStdoutLine(processState, stdoutBuffer);
+      }
+      if (stderrBuffer.trim() && self._onStderr) {
+        self._onStderr(processState.id, stderrBuffer);
+      }
+      console.log('[claude-swift] Process ' + processState.id + ' exited: code=' + code + ' signal=' + signal);
+      trace('Process ' + processState.id + ' exited: code=' + code + ' signal=' + signal);
+      if (self._handleFlatlineRetry(processState, proc, code, signal || '')) {
+        return;
+      }
+      if (processState.deferredResultLine && self._onStdout) {
+        self._onStdout(processState.id, processState.deferredResultLine);
+        processState.deferredResultLine = null;
+      }
+      if (
+        processState.retryCount > 0 &&
+        processState.completedSuccessfully &&
+        processState.latestCliSessionId
+      ) {
+        const persistenceResult = self._sessionOrchestrator.persistRecoveredCliSession({
+          cliSessionId: processState.latestCliSessionId,
+          envVars: processState.envVars,
+        });
+        if (!persistenceResult.success) {
+          trace('WARNING: Failed to persist recovered cliSessionId for process ' + processState.id + ': ' + persistenceResult.error);
+        }
+      }
+      // Preserve null code for signaled exits - don't coerce to 0
+      if (self._onExit) self._onExit(processState.id, code, signal || '');
+      if (self._processes.get(processState.id) === proc) {
+        self._processes.delete(processState.id);
+      }
+      self._processStates.delete(processState.id);
+    });
+    proc.on('error', function(err) {
+      console.error('[claude-swift] Process ' + processState.id + ' error:', err);
+      if (self._onError) self._onError(processState.id, err.message, err.stack);
+    });
+  }
+
+  _handleProcessStdoutLine(processState, line) {
+    if (!line.trim() || !this._onStdout) {
+      return;
+    }
+    const ignoredSdkType = getIgnoredSdkMessageType(line);
+    if (ignoredSdkType) {
+      if (TRACE_IO) {
+        trace('stdout ignored sdk message type: ' + ignoredSdkType);
+      }
+      return;
+    }
+
+    const parsed = parseJsonLine(line);
+    const cliSessionId = extractCliSessionId(parsed);
+    if (cliSessionId) {
+      processState.latestCliSessionId = cliSessionId;
+    }
+    if (hasAssistantResponse(parsed)) {
+      processState.hadFirstResponse = true;
+    }
+    if (isSuccessfulResult(parsed)) {
+      processState.completedSuccessfully = true;
+    }
+    if (
+      processState.attemptedResume &&
+      processState.retryCount === 0 &&
+      !processState.hadFirstResponse &&
+      isFlatlineResumeResult(parsed)
+    ) {
+      processState.deferredResultLine = line + '\n';
+      trace('Deferred flatline resume result for process ' + processState.id);
+      return;
+    }
+
+    processState.stdoutSeq += 1;
+    const msgType = parsed ? (parsed.type || (parsed.message && parsed.message.role) || 'data') : 'unknown';
+    console.log('[stdout-order] seq=' + processState.stdoutSeq + ' type=' + msgType + ' ts=' + Date.now() + ' len=' + line.length);
+    if (TRACE_IO) {
+      trace('stdout line: ' + line.substring(0, 500) + (line.length > 500 ? '...' : ''));
+    }
+    this._onStdout(processState.id, line + '\n');
+  }
+
+  _handleFlatlineRetry(processState, proc, code, signal) {
+    if (
+      !processState.attemptedResume ||
+      processState.retryCount > 0 ||
+      processState.hadFirstResponse ||
+      signal
+    ) {
+      trace('Flatline retry skipped for ' + processState.id + ': ' +
+        (!processState.attemptedResume ? 'not a resume' :
+         processState.retryCount > 0 ? 'already retried' :
+         processState.hadFirstResponse ? 'had response' :
+         'killed by signal ' + signal));
+      return false;
+    }
+
+    const retryContext = this._sessionOrchestrator.prepareFlatlineRetry({
+      args: processState.args,
+      envVars: processState.envVars,
+      sharedCwdPath: processState.sharedCwdPath,
+    });
+    if (!retryContext.success) {
+      trace('Skipping flatline retry for process ' + processState.id + ': ' + retryContext.error);
+      return false;
+    }
+
+    const deferredResultLine = processState.deferredResultLine;
+    processState.retryCount += 1;
+    processState.args = Array.isArray(retryContext.args) ? retryContext.args.slice() : [];
+    processState.envVars = retryContext.envVars && typeof retryContext.envVars === 'object'
+      ? { ...retryContext.envVars }
+      : processState.envVars;
+    processState.sharedCwdPath = retryContext.sharedCwdPath;
+    processState.attemptedResume = false;
+    processState.continuityPlan = retryContext.continuityPlan || null;
+
+    trace('Retrying flatlined resume via ' + (retryContext.retryMode || 'fresh') + ' path for process ' + processState.id + ' after exit code=' + code);
+    const retryResult = this._startManagedProcess(processState);
+    if (retryResult && retryResult.success) {
+      processState.deferredResultLine = null;
+      if (this._processes.get(processState.id) === proc) {
+        this._processes.delete(processState.id);
+      }
+      return true;
+    }
+
+    processState.deferredResultLine = deferredResultLine;
+    trace('Fresh retry failed for process ' + processState.id + ': ' + (retryResult && retryResult.error ? retryResult.error : 'unknown error'));
+    if (this._onError && retryResult && retryResult.error) {
+      this._onError(processState.id, retryResult.error, '');
+    }
+    return false;
   }
 
   stopVM() {
@@ -1353,6 +2068,7 @@ class SwiftAddonStub extends EventEmitter {
       try { entry[1].kill('SIGTERM'); } catch (e) {}
     }
     this._processes.clear();
+    this._processStates.clear();
     this._guestConnected = false;
     this._emit('guestConnectionChanged', { connected: false });
   }
@@ -1393,19 +2109,45 @@ class SwiftAddonStub extends EventEmitter {
     return this.killProcess(id);
   }
 
+  isProcessRunning(id) {
+    const proc = this._processes.get(id);
+    // Only check exitCode - proc.killed flips on signal send, not process exit
+    return !!(proc && proc.exitCode === null);
+  }
+
   writeToProcess(id, data) {
     console.log('[claude-swift] writeToProcess(' + id + ')');
-    const proc = this._processes.get(id);
-    if (proc && proc.stdin) {
-      // Translate /sessions/... paths to host paths in stdin data
-      let translatedData = data;
-      if (typeof data === 'string' && data.includes('/sessions/')) {
-        translatedData = data.replace(/\/sessions\//g, SESSIONS_BASE + '/');
-        if (TRACE_IO) {
-          trace('writeToProcess: translated /sessions/ paths in stdin');
+    const processState = this._processStates.get(id);
+    if (processState) {
+      const chunkSize = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data), 'utf8');
+      // Single chunk larger than the entire cap: drop history, skip recording.
+      // Without this, eviction empties history and the oversized chunk is
+      // still pushed, leaving stdinHistoryBytes permanently above the limit.
+      if (chunkSize > MAX_STDIN_HISTORY_BYTES) {
+        trace('WARNING: stdinHistory chunk exceeds cap for process ' + id + ' (' + chunkSize + ' bytes), clearing history and skipping record');
+        processState.stdinHistory = [];
+        processState.stdinHistoryBytes = 0;
+      } else {
+        processState.stdinHistoryBytes += chunkSize;
+        if (processState.stdinHistoryBytes > MAX_STDIN_HISTORY_BYTES) {
+          trace('WARNING: stdinHistory size cap reached for process ' + id + ', evicting oldest entries');
+          while (processState.stdinHistory.length > 0 && processState.stdinHistoryBytes > MAX_STDIN_HISTORY_BYTES / 2) {
+            const removed = processState.stdinHistory.shift();
+            processState.stdinHistoryBytes -= (Buffer.isBuffer(removed) ? removed.length : Buffer.byteLength(String(removed), 'utf8'));
+          }
         }
+        processState.stdinHistory.push(data);
       }
-      proc.stdin.write(translatedData);
+    }
+    const proc = this._processes.get(id);
+    if (proc && proc.stdin && proc.exitCode === null) {
+      trace('Sending ' + Buffer.byteLength(data) + ' bytes to stdin of process ' + id);
+      proc.stdin.write(data, (err) => {
+        if (err) trace('stdin write error for process ' + id + ': ' + err.message);
+      });
+    } else {
+      trace('stdin write dropped for process ' + id + ': ' +
+        (!proc ? 'no process' : proc.exitCode !== null ? 'exited with code ' + proc.exitCode : 'no stdin'));
     }
   }
 
@@ -1415,7 +2157,7 @@ class SwiftAddonStub extends EventEmitter {
   }
 
   isGuestConnected() {
-    return this._guestConnected;
+    return Promise.resolve(this._guestConnected);
   }
 
   getRunningStatus() {
@@ -1448,6 +2190,12 @@ setTimeout(() => {
 
 module.exports = instance;
 module.exports.default = instance;
+
+module.exports.filterEnv = filterEnv;
+
+// Exposed for tests: binary-resolution guards (see issue #132).
+module.exports.resolveClaudeBinaryPath = resolveClaudeBinaryPath;
+module.exports.isRunnableLinuxBinary = isRunnableLinuxBinary;
 
 // For ESM compatibility - mark as ES module
 Object.defineProperty(module.exports, '__esModule', { value: true });

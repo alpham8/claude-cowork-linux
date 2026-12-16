@@ -21,26 +21,38 @@
 const { ipcMain } = require('electron');
 const EventEmitter = require('events');
 const path = require('path');
-const os = require('os');
 const fs = require('fs');
+const { createDirs } = require('../../../cowork/dirs.js');
+const { redactCredentials } = require('../../../cowork/credential_classifier.js');
+const safeFs = require('./safe_fs.js');
 
 const LOG_PREFIX = '[claude-native-stub]';
+const DIRS = global.__coworkDirs || createDirs();
 
 function log(...args) {
   console.log(LOG_PREFIX, ...args);
 }
 
 function trace(category, msg, data = null) {
+  const safeMsg = typeof msg === 'string' ? redactCredentials(msg) : msg;
+  // trace() runs before the real work of showNotification, revealInFinder and
+  // the rest, so it must never throw: if redaction ever leaves text that is
+  // not JSON, keep the redacted string instead.
+  let safeData = null;
+  if (data != null) {
+    const redacted = redactCredentials(JSON.stringify(data));
+    try { safeData = JSON.parse(redacted); } catch (_) { safeData = redacted; }
+  }
   const entry = {
     ts: new Date().toISOString(),
     cat: category,
-    msg,
-    data
+    msg: safeMsg,
+    data: safeData,
   };
   // Write to trace file if CLAUDE_NATIVE_TRACE is set
   if (process.env.CLAUDE_NATIVE_TRACE) {
     const logDir = process.env.CLAUDE_LOG_DIR ||
-      path.join(os.homedir(), '.local/share/claude-cowork/logs');
+      DIRS.coworkLogsDir;
     try {
       fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
       fs.appendFileSync(
@@ -52,87 +64,15 @@ function trace(category, msg, data = null) {
   }
 }
 
-// ============================================================
-// IPC Handler Registration
-// These handlers are what the app expects to exist
-// ============================================================
-
-function safeHandle(channel, handler) {
+function canonicalizeResolvableHostPath(hostPath) {
+  if (typeof hostPath !== 'string' || !path.isAbsolute(hostPath)) {
+    return hostPath;
+  }
   try {
-    // Check if handler already exists
-    // ipcMain doesn't expose a direct check, so we track our own
-    ipcMain.handle(channel, handler);
-    log(`  Registered: ${channel}`);
-    return true;
-  } catch (e) {
-    if (e.message && e.message.includes('already registered')) {
-      log(`  Skipped (exists): ${channel}`);
-      return false;
-    }
-    log(`  Error registering ${channel}:`, e.message);
-    return false;
+    return fs.realpathSync(hostPath);
+  } catch (_) {
+    return hostPath;
   }
-}
-
-function registerCriticalHandlers() {
-  log('Registering critical IPC handlers...');
-
-  // Local Agent Mode Sessions
-  safeHandle('LocalAgentModeSessions_$_getAll', async () => {
-    trace('IPC', 'LocalAgentModeSessions_$_getAll called');
-    return []; // Return empty sessions list
-  });
-
-  // Claude Code
-  safeHandle('ClaudeCode_$_prepare', async () => {
-    trace('IPC', 'ClaudeCode_$_prepare called');
-    return { ready: false, reason: 'linux-stub' };
-  });
-
-  // Claude VM handlers
-  const vmHandlers = {
-    'ClaudeVM_$_download': async () => ({ status: 'unavailable', reason: 'linux-stub' }),
-    'ClaudeVM_$_getDownloadStatus': async () => ({ status: 'unavailable' }),
-    'ClaudeVM_$_getRunningStatus': async () => ({ running: false }),
-    'ClaudeVM_$_start': async () => ({ started: false, reason: 'linux-stub' }),
-  };
-
-  for (const [channel, handler] of Object.entries(vmHandlers)) {
-    safeHandle(channel, handler);
-  }
-
-  // Window Control
-  safeHandle('WindowControl_$_setThemeMode', async (event, mode) => {
-    trace('IPC', 'WindowControl_$_setThemeMode called', { mode });
-    // Could integrate with system theme here
-    return { success: true };
-  });
-
-  // Quick Entry
-  safeHandle('QuickEntry_$_setRecentChats', async (event, chats) => {
-    trace('IPC', 'QuickEntry_$_setRecentChats called', { count: chats?.length });
-    return { success: true };
-  });
-
-  // Account
-  safeHandle('Account_$_setAccountDetails', async (event, details) => {
-    trace('IPC', 'Account_$_setAccountDetails called');
-    return { success: true };
-  });
-
-  // Desktop Internationalization
-  safeHandle('DesktopIntl_$_getInitialLocale', async () => {
-    const locale = process.env.LANG?.split('.')[0] || 'en_US';
-    trace('IPC', 'DesktopIntl_$_getInitialLocale called', { locale });
-    return locale;
-  });
-
-  safeHandle('DesktopIntl_$_requestLocaleChange', async (event, locale) => {
-    trace('IPC', 'DesktopIntl_$_requestLocaleChange called', { locale });
-    return { success: true };
-  });
-
-  log('Critical IPC handlers registered.');
 }
 
 // ============================================================
@@ -181,7 +121,7 @@ class AuthRequest extends EventEmitter {
   }
 
   start(url, _callbackUrl) {
-    // SECURITY: Validate URL is an Anthropic OAuth origin before opening
+
     const ALLOWED_AUTH_ORIGINS = [
       'https://claude.ai', 'https://auth.anthropic.com',
       'https://accounts.anthropic.com', 'https://console.anthropic.com',
@@ -197,7 +137,7 @@ class AuthRequest extends EventEmitter {
       return;
     }
 
-    // SECURITY: Use execFile (not exec) to prevent command injection
+
     const { execFile } = require('child_process');
     execFile('xdg-open', [url], (err) => {
       if (err) console.error('[claude-native] Failed to open browser:', err.message);
@@ -240,18 +180,36 @@ const nativeStub = {
   // File system integration
   revealInFinder: (filePath) => {
     trace('NATIVE', 'revealInFinder', { path: filePath });
-    // xdg-open on Linux
+    // xdg-open on Linux — open the directory itself when given a directory,
+    // otherwise reveal the nearest existing parent for missing files.
     const { spawn } = require('child_process');
-    spawn('xdg-open', [path.dirname(filePath)], { detached: true, stdio: 'ignore' });
+    let revealDir = filePath;
+    try {
+      const stats = fs.statSync(filePath);
+      revealDir = stats.isDirectory()
+        ? canonicalizeResolvableHostPath(filePath)
+        : canonicalizeResolvableHostPath(path.dirname(filePath));
+    } catch (_) {
+      // Only fall back to immediate parent, not arbitrary ancestors
+      const parentDir = path.dirname(filePath);
+      try {
+        fs.accessSync(parentDir, fs.constants.R_OK);
+        revealDir = parentDir;
+      } catch (_) {
+        console.error('[claude-native] revealInFinder: target and parent missing:', filePath);
+        return; // Don't open unrelated directories
+      }
+    }
+    spawn('xdg-open', [revealDir], { detached: true, stdio: 'ignore' });
   },
 
-  // Accessibility
-  isAccessibilityEnabled: () => true,
-  requestAccessibilityPermission: () => Promise.resolve(true),
+  // Accessibility — deny by default (Linux has no TCC prompt)
+  isAccessibilityEnabled: () => false,
+  requestAccessibilityPermission: () => Promise.resolve(false),
 
-  // Screen capture
-  hasScreenCapturePermission: () => true,
-  requestScreenCapturePermission: () => Promise.resolve(true),
+  // Screen capture — deny by default (Linux has no TCC prompt)
+  hasScreenCapturePermission: () => false,
+  requestScreenCapturePermission: () => Promise.resolve(false),
 };
 
 // ============================================================
@@ -290,17 +248,49 @@ function write_registry_value(request) {
 }
 
 function get_app_info_for_file(filePath) {
-  // Could implement with xdg-mime
-  return null;
+  const resolvedPath = canonicalizeResolvableHostPath(filePath);
+  const fallbackName = path.basename(resolvedPath || filePath || '');
+  const info = {
+    path: resolvedPath,
+    name: fallbackName,
+    displayName: fallbackName,
+  };
+  if (typeof resolvedPath !== 'string' || resolvedPath.length === 0) {
+    return info;
+  }
+  try {
+    const { execFileSync } = require('child_process');
+    const mimeType = execFileSync('xdg-mime', ['query', 'filetype', resolvedPath], {
+      encoding: 'utf-8',
+      timeout: 2000,
+    }).trim();
+    if (mimeType) {
+      info.mimeType = mimeType;
+      try {
+        const desktopFile = execFileSync('xdg-mime', ['query', 'default', mimeType], {
+          encoding: 'utf-8',
+          timeout: 2000,
+        }).trim();
+        if (desktopFile) {
+          const desktopId = desktopFile.replace(/\.desktop$/i, '');
+          info.desktopFile = desktopFile;
+          info.id = desktopId;
+          info.bundleIdentifier = desktopId;
+          info.name = desktopId;
+          info.displayName = desktopId;
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return info;
 }
 
 // ============================================================
 // Module initialization
 // ============================================================
 
-// NOTE: IPC handlers are now registered in linux-loader.js setupEipcHandlers()
-// This avoids duplicate registration and ensures correct return values
-// registerCriticalHandlers() is no longer called here
+// NOTE: this module registers no IPC handlers. Linux overrides are installed
+// by frame-fix-wrapper.js from cowork/ipc_overrides.js.
 
 log('claude-native stub loaded successfully');
 
@@ -332,6 +322,9 @@ module.exports = {
   writeRegistryValue: write_registry_value,
   get_app_info_for_file,
   getAppInfoForFile: get_app_info_for_file,
+
+  // safe-fs containment API (asar 1.22209.x): openRootDir + *Beneath ops.
+  ...safeFs,
 
   // Native stub functions
   ...nativeStub,

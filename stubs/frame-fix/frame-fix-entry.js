@@ -1,55 +1,23 @@
-// Load frame fix first (patches platform, IPC handlers, BrowserWindow)
+// Load frame fix first
 require('./frame-fix-wrapper.js');
-// Then load patched main (index.js has yukonSilver patches)
-require('./.vite/build/index.js');
 
-// ============================================================
-// Post-load: Replace IPC handlers that crash on Linux
-// ============================================================
-// The asar registers handlers for ClaudeVM (macOS VM management) and
-// ClaudeCode (binary download) that crash on Linux. We replace them
-// with static stubs AFTER the asar has registered them.
-const { ipcMain, app } = require('electron');
-
-const EIPC_UUID = '61a9f65f-1ad1-4154-b2da-52d6d0694886';
-const NAMESPACE = 'claude.web';
-
-const IPC_STUBS = {
-  'ClaudeVM_$_getDownloadStatus': { status: 'ready', downloaded: true, installed: true, progress: 100, version: 'linux-native-1.0.0' },
-  'ClaudeVM_$_download': { status: 'ready', downloaded: true, progress: 100 },
-  'ClaudeVM_$_getRunningStatus': { running: true, connected: true, status: 'connected' },
-  'ClaudeVM_$_startVM': { started: true, status: 'running' },
-  'ClaudeVM_$_checkVirtualMachinePlatform': { supported: true, enabled: true },
-  'ClaudeVM_$_enableVirtualMachinePlatform': { success: true },
-  'ClaudeVM_$_setYukonSilverConfig': { success: true },
-  'ClaudeVM_$_deleteAndReinstall': { success: true },
-};
-
-function replaceHandlers(label) {
-  let replaced = 0;
-  for (const [suffix, response] of Object.entries(IPC_STUBS)) {
-    const channel = `$eipc_message$_${EIPC_UUID}_$_${NAMESPACE}_$_${suffix}`;
-    try {
-      ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, async () => response);
-      replaced++;
-    } catch (e) {
-      // Handler might not be registered yet
-    }
-  }
-  if (replaced > 0) console.log(`[IPC-PostLoad] ${label}: replaced ${replaced} handler(s) with Linux stubs`);
-  return replaced;
-}
-
-// Try immediately (handlers registered synchronously during require)
-replaceHandlers('sync');
-
-// Also try on next tick (handlers registered via setImmediate/nextTick)
-process.nextTick(() => replaceHandlers('nextTick'));
-
-// Also try after app is ready (handlers registered in whenReady callback)
-app.whenReady().then(() => {
-  replaceHandlers('whenReady');
-  // Final attempt after a short delay for any async registration
-  setTimeout(() => replaceHandlers('delayed'), 500);
-});
+// Then load the patched Electron main process.
+//
+// Newer Claude Desktop builds (observed on asar 1.19367.0+) split the main
+// entry into two files:
+//   - index.pre.js — the real entry: it stashes the @sentry/electron/main
+//     namespace on globalThis.__sentryElectronMain, then require()s index.js.
+//   - index.js — carries the yukonSilver/cowork patches, but now begins with a
+//     "sentryMainShim" guard that throws if __sentryElectronMain is unset.
+// Requiring index.js directly skips the stash, so the shim throws and the main
+// process crashes on launch (issue #154). Older single-entry builds have no
+// index.pre.js and must load index.js directly.
+//
+// Prefer index.pre.js when it exists so the stash runs (it then pulls in the
+// still-patched index.js); fall back to index.js otherwise. Runtime detection
+// keeps both asar layouts working with no version assumption baked in.
+const fs = require('fs');
+const path = require('path');
+const buildDir = path.join(__dirname, '.vite', 'build');
+const preEntry = path.join(buildDir, 'index.pre.js');
+require(fs.existsSync(preEntry) ? preEntry : path.join(buildDir, 'index.js'));
