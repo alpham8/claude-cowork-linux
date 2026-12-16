@@ -529,7 +529,7 @@ On Linux, closing the main window quits Claude and ends running Cowork sessions,
 <details>
 <summary><strong>"Reveal in file manager" on KDE, Xfce and others</strong></summary>
 
-`revealFile()` calls the `org.freedesktop.FileManager1` D-Bus interface, which Dolphin, Nautilus, Thunar and Nemo implement, and falls back to opening the folder with `xdg-open`. File previews try `gnome-sushi`, then `kioclient exec` (KDE), then `xdg-open`.
+`revealFile()` calls the `org.freedesktop.FileManager1` D-Bus interface, which Dolphin, Nautilus, Thunar and Nemo implement, and falls back to opening the folder with `xdg-open`. File previews try `gnome-sushi`, then `xdg-open`.
 
 </details>
 
