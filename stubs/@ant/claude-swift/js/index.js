@@ -989,11 +989,14 @@ class SwiftAddonStub extends EventEmitter {
           }
           if (targetIsFile) {
             // freedesktop FileManager1 works with Dolphin, Nautilus, Thunar, Nemo, etc.
+            // dbus-send splits array:string: at commas and pathToFileURL leaves
+            // them as-is, so encode them to keep the path one single item.
+            const itemUri = require('url').pathToFileURL(hostPath).href.replace(/,/g, '%2C');
             execFile('dbus-send', [
               '--session', '--dest=org.freedesktop.FileManager1',
               '--type=method_call', '/org/freedesktop/FileManager1',
               'org.freedesktop.FileManager1.ShowItems',
-              'array:string:' + require('url').pathToFileURL(hostPath).href, 'string:',
+              'array:string:' + itemUri, 'string:',
             ], (err) => {
               if (err) {
                 execFile('xdg-open', [revealDir], () => {});
@@ -1024,14 +1027,10 @@ class SwiftAddonStub extends EventEmitter {
         console.log('[claude-swift] desktop.previewFile() resolved to:', hostPath);
         try {
           const { execFile } = require('child_process');
-          // Try gnome-sushi (GNOME Quick Look), then kioclient (KDE), fall back to xdg-open
+          // Try gnome-sushi (GNOME Quick Look), fall back to xdg-open
           execFile('gnome-sushi', [hostPath], (err) => {
             if (err) {
-              execFile('kioclient', ['exec', hostPath], (err2) => {
-                if (err2) {
-                  execFile('xdg-open', [hostPath], () => {});
-                }
-              });
+              execFile('xdg-open', [hostPath], () => {});
             }
           });
           return Promise.resolve(true);
