@@ -1150,6 +1150,27 @@ class SwiftAddonStub extends EventEmitter {
       },
     };
 
+    // Memory-pressure events and the network path monitor (asar 19.x). No
+    // Linux source is wired up, so subscribe() reports false: the app then
+    // records no pressure telemetry and treats the network as neither Low
+    // Data nor metered. It only calls unsubscribe()/awakeMilliseconds()
+    // after a successful subscribe, so those are deliberately absent.
+    this.memoryPressure = {
+      subscribe: (listener) => false,
+    };
+    this.networkPath = {
+      subscribe: (listener) => false,
+    };
+
+    // Feature groups (asar 19.x): nativeGroup(name) hands out an object of
+    // native functions per feature (sableOtter, harbor, artifactApps, ...).
+    // None exist on Linux. Callers test for undefined (e.g. harbor uses
+    // `!== void 0`), so null would wrongly report the group as present.
+    this.nativeGroup = (name) => {
+      trace('nativeGroup(' + String(name) + ') -> undefined');
+      return undefined;
+    };
+
     // Midnight Owl (scheduling/time-based features)
     this.midnightOwl = {
       isEnabled: () => false,
@@ -1174,6 +1195,12 @@ class SwiftAddonStub extends EventEmitter {
         console.log('[claude-swift] vm.isSupported() called - returning true');
         trace('vm.isSupported() called');
         return true;
+      },
+      // asar 19.x probes VM support once per app version and caches the
+      // string; "supported" matches the patched platform gate.
+      isVirtualizationSupported: async () => {
+        trace('vm.isVirtualizationSupported() called');
+        return 'supported';
       },
       isGuestConnected: (() => {
         let _lastLog = 0;
