@@ -1505,10 +1505,10 @@ registerElectronAppListener(null, 'before-quit', () => {
  * locale's main variant and finally to en-US.
  *
  * @param {string} locale BCP 47 tag or POSIX locale such as "de_DE.UTF-8".
+ * @param {string} lang Lower-case language subtag of that locale, e.g. "de".
  * @return {Object<string, string>} Translation table; empty when no file was readable.
  */
-function loadAppI18nTable(locale) {
-  const lang = locale.split(/[-_.]/)[0].toLowerCase();
+function loadAppI18nTable(locale, lang) {
   const candidates = [locale.split('.')[0].replace('_', '-')];
   if (QUIT_I18N_LOCALE_VARIANTS[lang]) {
     candidates.push(QUIT_I18N_LOCALE_VARIANTS[lang]);
@@ -1538,7 +1538,7 @@ function getQuitPromptStrings() {
   const { app } = require('electron');
   const locale = app.getLocale() || process.env.LANG || 'en-US';
   const lang = locale.split(/[-_.]/)[0].toLowerCase();
-  const table = loadAppI18nTable(locale);
+  const table = loadAppI18nTable(locale, lang);
   const prompt = QUIT_PROMPTS[lang] || QUIT_PROMPTS.en;
   quitStringsCache = {
     quit: table[QUIT_I18N_KEY_QUIT] || 'Quit',
